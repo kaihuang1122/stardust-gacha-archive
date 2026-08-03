@@ -1,0 +1,68 @@
+{
+  "info": {
+    "export_timestamp": "1785772800",
+    "export_app": "星塵檔案測試",
+    "export_app_version": "1.0.0",
+    "version": "v4.2"
+  },
+  "hk4e": [
+    {
+      "uid": "900000001",
+      "timezone": 8,
+      "lang": "zh-tw",
+      "list": [
+        {
+          "uigf_gacha_type": "301",
+          "gacha_type": "301",
+          "item_id": "10000089",
+          "count": "1",
+          "time": "2026-08-01 12:00:00",
+          "name": "測試角色",
+          "item_type": "角色",
+          "rank_type": "5",
+          "id": "1736000000000000001"
+        }
+      ]
+    }
+  ],
+  "hkrpg": [
+    {
+      "uid": "800000001",
+      "timezone": 8,
+      "lang": "zh-tw",
+      "list": [
+        {
+          "gacha_id": "test-11",
+          "gacha_type": "11",
+          "item_id": "1308",
+          "count": "1",
+          "time": "2026-08-02 12:00:00",
+          "name": "測試角色",
+          "item_type": "角色",
+          "rank_type": "5",
+          "id": "1736000000000000002"
+        }
+      ]
+    }
+  ],
+  "nap": [
+    {
+      "uid": "1300000001",
+      "timezone": 8,
+      "lang": "zh-tw",
+      "list": [
+        {
+          "gacha_id": "test-2",
+          "gacha_type": "2",
+          "item_id": "1211",
+          "count": "1",
+          "time": "2026-08-03 12:00:00",
+          "name": "測試代理人",
+          "item_type": "代理人",
+          "rank_type": "4",
+          "id": "1736000000000000003"
+        }
+      ]
+    }
+  ]
+}

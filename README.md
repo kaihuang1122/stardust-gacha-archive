@@ -1,0 +1,63 @@
+# 星塵檔案
+
+原神、崩壞：星穹鐵道與絕區零的 Windows 本機抽卡記錄擷取與可視化工具。
+
+星塵檔案會從遊戲本機 Web 快取尋找短效抽卡授權網址，直接向米哈遊／HoYoverse 官方 API 取得記錄，再以 UIGF v4.2 保存於電腦。沒有帳號登入、代理憑證、注入、遙測或雲端同步。
+
+## 已完成的功能
+
+- 原神、星穹鐵道、絕區零與多 UID 整合檔案。
+- 自動掃描標準安裝位置；亦可手動貼入抽卡歷史網址。
+- 按遊戲與卡池增量分頁、去重、保留已從官方頁面消失的舊記錄。
+- 總抽數、高稀有度數量、平均出金、每個共享保底卡池的目前進度。
+- 月份分布、最近出金、搜尋與稀有度篩選。
+- UIGF v4.x 匯入與 UIGF v4.2 匯出；CSV 匯出。
+- Windows 內建 PowerShell 本機服務，不需另外安裝資料庫。
+- 瀏覽器模式可單獨匯入 UIGF；完整版則將資料寫入本機檔案。
+
+## 快速開始
+
+1. 解壓縮發行包。
+2. 雙擊 `啟動星塵檔案.cmd`。工具只會監聽 `127.0.0.1`，不會開放給區域網路。
+3. 在欲更新的遊戲中開啟一次祈願／躍遷／調頻歷史頁面。
+4. 回到星塵檔案，按「同步記錄」→「自動尋找三款遊戲」。
+
+使用完畢可在頁尾按「停止本機服務」，或雙擊 `停止星塵檔案.cmd`。若啟動後沒有開啟頁面，可改用 `local/啟動星塵檔案.cmd` 顯示診斷訊息。
+
+資料預設保存在發行包內的 `data/archive.json`。移動或更新工具前，保留整個 `data` 資料夾即可。
+
+若自動掃描找不到自訂安裝位置，可在同步視窗手動貼入包含 `getGachaLog` 的完整歷史網址。工具只接受官方 HTTPS host 與固定 API path。
+
+## 匯入與備份
+
+- 「匯入 UIGF」會按 `(遊戲, UID, 記錄 ID)` 合併，不會用新檔覆蓋舊記錄。
+- 「匯出 → UIGF v4.2」適合在其他相容工具間搬移或完整備份。
+- 「匯出 → CSV」適合試算表分析，不建議作為唯一備份。
+- 官方抽卡頁只保留有限時間；請定期同步與匯出 UIGF。
+
+## 隱私與安全
+
+- 抽卡網址中的 `authkey` 具有短效讀取權限，應視為秘密。
+- 星塵檔案只在同步期間將網址保留於記憶體，不寫入資料檔、日誌、瀏覽器儲存空間或匯出檔。
+- 僅允許三款遊戲的官方 `mihoyo.com`／`hoyoverse.com` API host；不跟隨跨站重新導向。
+- 不讀取帳號密碼、Cookie、SToken、程序記憶體，也不安裝代理或根憑證。
+- 工具不會修改、清除或關閉遊戲快取與程序。
+
+## 技術結構
+
+- `app/`：React／TypeScript 可視化介面與 UIGF 轉換。
+- `standalone/`：可由本機服務載入的靜態入口。
+- `local/`：PowerShell 5.1+ 快取掃描、官方 API 同步與本機 HTTP 服務。
+- `release/app/`：完成建置的離線前端。
+- `tests/`：成品渲染、安全與發行檔測試。
+
+開發環境需要 Node.js 22.13+。安裝依賴後可使用 `pnpm run dev` 預覽、`pnpm run build:all` 建置，以及 `pnpm test` 驗證。
+
+## 格式與研究依據
+
+- [UIGF v4.2 官方規格](https://uigf.org/en/standards/uigf.html)：三款遊戲、多帳號與欄位格式。
+- [Starward 抽卡核心](https://github.com/Scighost/Starward/tree/main/src/Starward.Core/Gacha)：現行 endpoint、卡池類型、分頁與區服處理參考。
+- [HoYo.Gacha](https://github.com/lgou2w/HoYo.Gacha)：三遊戲本機 Chromium 快取擷取流程參考。
+- [HoYo.Gacha DiskCache 文件](https://github.com/lgou2w/HoYo.Gacha/blob/main/docs/DiskCache.md)：Chromium blockfile 快取格式參考。
+
+星塵檔案是非官方社群工具，與米哈遊、HoYoverse 或 Cognosphere 無關。遊戲名稱與相關商標屬其權利人；本專案不附帶遊戲圖片或官方素材。

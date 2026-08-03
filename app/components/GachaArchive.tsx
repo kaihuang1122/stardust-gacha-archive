@@ -1,0 +1,740 @@
+"use client";
+
+import { useEffect, useMemo, useRef, useState } from "react";
+import { DEMO_ARCHIVE } from "../lib/demo-data";
+import {
+  getAveragePity,
+  getMonthlyBuckets,
+  getPityEvents,
+  getPoolSummaries,
+} from "../lib/stats";
+import {
+  GAME_META,
+  getRarityLabel,
+  getPoolLabel,
+  isHighRarity,
+  isMidRarity,
+  type ArchiveState,
+  type GameFilter,
+  type GameKey,
+  type PullRecord,
+  type ServiceStatus,
+} from "../lib/types";
+import {
+  archiveFromUigf,
+  mergeArchives,
+  parseUigf,
+  toCsv,
+  toUigf,
+} from "../lib/uigf";
+import "./gacha-archive.css";
+
+const GAME_ORDER: GameKey[] = ["hk4e", "hkrpg", "nap"];
+const LOCAL_CACHE_KEY = "stardust-archive-uigf-v4";
+
+type RankFilter = "all" | "high" | "mid";
+
+function downloadText(filename: string, content: string, type: string) {
+  const blob = new Blob([content], { type });
+  const url = URL.createObjectURL(blob);
+  const anchor = document.createElement("a");
+  anchor.href = url;
+  anchor.download = filename;
+  anchor.click();
+  URL.revokeObjectURL(url);
+}
+
+function formatRelativeTime(value: string | null): string {
+  if (!value) return "尚未同步";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "已同步";
+  return new Intl.DateTimeFormat("zh-TW", {
+    month: "numeric",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  }).format(date);
+}
+
+function formatCompact(value: number): string {
+  return new Intl.NumberFormat("zh-TW").format(value);
+}
+
+function sourceLabel(source: ArchiveState["source"]): string {
+  if (source === "service") return "本機檔案";
+  if (source === "import") return "匯入資料";
+  if (source === "demo") return "示範資料";
+  return "尚無資料";
+}
+
+function StatCard({
+  eyebrow,
+  value,
+  note,
+  accent,
+}: {
+  eyebrow: string;
+  value: string;
+  note: string;
+  accent?: boolean;
+}) {
+  return (
+    <article className={`stat-card${accent ? " stat-card--accent" : ""}`}>
+      <p>{eyebrow}</p>
+      <strong>{value}</strong>
+      <span>{note}</span>
+    </article>
+  );
+}
+
+function GameMark({ game, small = false }: { game: GameKey; small?: boolean }) {
+  const meta = GAME_META[game];
+  return (
+    <span
+      className={`game-mark${small ? " game-mark--small" : ""}`}
+      style={{ "--game-accent": meta.accent } as React.CSSProperties}
+      aria-hidden="true"
+    >
+      {meta.short}
+    </span>
+  );
+}
+
+function EmptyBars() {
+  return (
+    <div className="empty-bars" aria-hidden="true">
+      <i />
+      <i />
+      <i />
+      <i />
+      <i />
+    </div>
+  );
+}
+
+export default function GachaArchive() {
+  const [archive, setArchive] = useState<ArchiveState>(DEMO_ARCHIVE);
+  const [status, setStatus] = useState<ServiceStatus>({ available: false });
+  const [gameFilter, setGameFilter] = useState<GameFilter>("all");
+  const [rankFilter, setRankFilter] = useState<RankFilter>("all");
+  const [query, setQuery] = useState("");
+  const [visibleCount, setVisibleCount] = useState(12);
+  const [syncOpen, setSyncOpen] = useState(false);
+  const [syncUrl, setSyncUrl] = useState("");
+  const [syncGame, setSyncGame] = useState<GameKey>("hk4e");
+  const [syncing, setSyncing] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    const hydrate = async () => {
+      const saved = localStorage.getItem(LOCAL_CACHE_KEY);
+      if (saved) {
+        try {
+          const localArchive = archiveFromUigf(JSON.parse(saved), "import");
+          if (localArchive.records.length && !cancelled) setArchive(localArchive);
+        } catch {
+          localStorage.removeItem(LOCAL_CACHE_KEY);
+        }
+      }
+
+      try {
+        const [archiveResponse, statusResponse] = await Promise.all([
+          fetch("/api/archive", { cache: "no-store" }),
+          fetch("/api/status", { cache: "no-store" }),
+        ]);
+        if (!archiveResponse.ok || !statusResponse.ok) throw new Error("service unavailable");
+        const [archiveJson, statusJson] = await Promise.all([
+          archiveResponse.json(),
+          statusResponse.json(),
+        ]);
+        if (cancelled) return;
+        setStatus({ available: true, ...statusJson });
+        const serviceArchive = archiveFromUigf(archiveJson, "service");
+        setArchive(serviceArchive);
+      } catch {
+        if (!cancelled) setStatus({ available: false });
+      }
+    };
+    hydrate();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!toast) return;
+    const timer = window.setTimeout(() => setToast(null), 3600);
+    return () => window.clearTimeout(timer);
+  }, [toast]);
+
+  useEffect(() => setVisibleCount(12), [gameFilter, rankFilter, query]);
+
+  const gameRecords = useMemo(
+    () =>
+      archive.records.filter(
+        (record) => gameFilter === "all" || record.game === gameFilter,
+      ),
+    [archive.records, gameFilter],
+  );
+  const pityEvents = useMemo(() => getPityEvents(gameRecords), [gameRecords]);
+  const poolSummaries = useMemo(() => getPoolSummaries(gameRecords), [gameRecords]);
+  const monthly = useMemo(() => getMonthlyBuckets(gameRecords), [gameRecords]);
+  const highCount = gameRecords.filter(isHighRarity).length;
+  const midCount = gameRecords.filter(isMidRarity).length;
+  const averagePity = getAveragePity(pityEvents);
+  const completePityCount = pityEvents.filter((event) => event.complete).length;
+
+  const filteredRecords = useMemo(() => {
+    const normalizedQuery = query.trim().toLocaleLowerCase("zh-TW");
+    return [...gameRecords]
+      .filter((record) => (
+        rankFilter === "all"
+        || (rankFilter === "high" && isHighRarity(record))
+        || (rankFilter === "mid" && isMidRarity(record))
+      ))
+      .filter((record) => {
+        if (!normalizedQuery) return true;
+        return [record.name, record.itemType, getPoolLabel(record.game, record.gachaType)]
+          .join(" ")
+          .toLocaleLowerCase("zh-TW")
+          .includes(normalizedQuery);
+      })
+      .sort((a, b) => b.time.localeCompare(a.time) || b.id.localeCompare(a.id));
+  }, [gameRecords, query, rankFilter]);
+
+  const maxMonth = Math.max(1, ...monthly.map((bucket) => bucket.total));
+  const gameCount = new Set(gameRecords.map((record) => record.game)).size;
+  const accountCount = archive.accounts.filter(
+    (account) => gameFilter === "all" || account.game === gameFilter,
+  ).length;
+
+  const persistBrowserCopy = (next: ArchiveState) => {
+    localStorage.setItem(LOCAL_CACHE_KEY, JSON.stringify(toUigf(next)));
+  };
+
+  const closeSyncModal = () => {
+    if (syncing) return;
+    setSyncOpen(false);
+    setSyncUrl("");
+  };
+
+  const handleImport = async (file: File) => {
+    try {
+      const raw = await file.text();
+      const json = JSON.parse(raw);
+      const normalized = parseUigf(json);
+
+      if (status.available) {
+        const response = await fetch("/api/import", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(normalized),
+        });
+        if (!response.ok) {
+          const error = await response.json().catch(() => ({}));
+          throw new Error(error.error?.message ?? error.message ?? "本機服務無法匯入這份檔案");
+        }
+        const refreshed = await fetch("/api/archive", { cache: "no-store" });
+        if (!refreshed.ok) throw new Error("匯入完成，但暫時無法重新載入本機檔案");
+        const next = archiveFromUigf(await refreshed.json(), "service");
+        setArchive(next);
+      } else {
+        const incoming = archiveFromUigf(normalized, "import");
+        const base = archive.source === "demo" ? { ...incoming, records: [], accounts: [] } : archive;
+        const next = mergeArchives(base, incoming);
+        setArchive(next);
+        persistBrowserCopy(next);
+      }
+      setToast(`已匯入 ${file.name}`);
+    } catch (error) {
+      setToast(error instanceof Error ? error.message : "匯入失敗，請檢查檔案格式");
+    } finally {
+      if (fileInputRef.current) fileInputRef.current.value = "";
+    }
+  };
+
+  const handleSync = async (automatic: boolean) => {
+    if (!status.available) {
+      setToast("請用「啟動星塵檔案」開啟本機完整版後再同步");
+      return;
+    }
+    if (!automatic && !syncUrl.trim()) {
+      setToast("請貼入遊戲抽卡歷史網址");
+      return;
+    }
+
+    setSyncing(true);
+    try {
+      const response = await fetch("/api/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(
+          automatic ? {} : { url: syncUrl.trim(), game: syncGame },
+        ),
+      });
+      const json = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(json.error?.message ?? json.message ?? "同步失敗");
+      const refreshed = await fetch("/api/archive", { cache: "no-store" });
+      if (!refreshed.ok) throw new Error("同步完成，但暫時無法重新載入本機檔案");
+      const next = archiveFromUigf(await refreshed.json(), "service");
+      setArchive(next);
+      setStatus((current) => ({
+        ...current,
+        available: true,
+        lastSync: new Date().toISOString(),
+      }));
+      setSyncOpen(false);
+      setSyncUrl("");
+      setToast(`同步完成，目前共有 ${formatCompact(next.records.length)} 筆記錄`);
+    } catch (error) {
+      setToast(error instanceof Error ? error.message : "同步失敗");
+    } finally {
+      setSyncing(false);
+      setSyncUrl("");
+    }
+  };
+
+  const exportUigf = async () => {
+    if (archive.source === "demo") {
+      setToast("示範資料不會匯出；請先匯入或同步你的記錄");
+      return;
+    }
+    if (status.available && archive.source === "service") {
+      window.location.href = "/api/export/uigf";
+      return;
+    }
+    downloadText(
+      `星塵檔案-UIGF-v4.2-${new Date().toISOString().slice(0, 10)}.json`,
+      JSON.stringify(toUigf(archive), null, 2),
+      "application/json;charset=utf-8",
+    );
+  };
+
+  const exportCsv = () => {
+    if (archive.source === "demo") {
+      setToast("示範資料不會匯出；請先匯入或同步你的記錄");
+      return;
+    }
+    if (status.available && archive.source === "service") {
+      window.location.href = "/api/export/csv";
+      return;
+    }
+    downloadText(
+      `星塵檔案-${new Date().toISOString().slice(0, 10)}.csv`,
+      toCsv(archive.records),
+      "text/csv;charset=utf-8",
+    );
+  };
+
+  const shutdownService = async () => {
+    try {
+      await fetch("/api/shutdown", { method: "POST" });
+    } catch {
+      // The request can disconnect while the local listener is shutting down.
+    }
+    setStatus({ available: false });
+    setToast("本機服務已停止；已載入的畫面仍可繼續瀏覽");
+  };
+
+  return (
+    <main className="archive-shell">
+      <header className="topbar">
+        <a className="brand" href="#top" aria-label="回到星塵檔案頂端">
+          <span className="brand-glyph" aria-hidden="true">✦</span>
+          <span>
+            <strong>星塵檔案</strong>
+            <small>本機抽卡檔案館</small>
+          </span>
+        </a>
+        <div className="topbar-actions">
+          <span className={`local-pill${status.available ? " is-online" : ""}`}>
+            <i aria-hidden="true" />
+            {status.available ? "本機服務已連線" : "僅瀏覽器模式"}
+          </span>
+          <button className="button button--ghost" onClick={() => fileInputRef.current?.click()}>
+            匯入 UIGF
+          </button>
+          <details className="export-menu">
+            <summary className="button button--ghost">匯出</summary>
+            <div className="export-menu__panel">
+              <button onClick={exportUigf}>UIGF v4.2</button>
+              <button onClick={exportCsv}>CSV 試算表</button>
+            </div>
+          </details>
+          <button className="button button--primary" onClick={() => setSyncOpen(true)}>
+            <span aria-hidden="true">↻</span> 同步記錄
+          </button>
+          <input
+            ref={fileInputRef}
+            className="visually-hidden"
+            type="file"
+            accept=".json,application/json"
+            onChange={(event) => {
+              const file = event.target.files?.[0];
+              if (file) handleImport(file);
+            }}
+          />
+        </div>
+      </header>
+
+      <section className="hero" id="top">
+        <div className="hero-copy">
+          <div className="hero-kicker">
+            <span>{sourceLabel(archive.source)}</span>
+            <span>更新於 {formatRelativeTime(archive.updatedAt)}</span>
+          </div>
+          <h1>
+            你的每一次相遇，<br />
+            都留在自己的電腦裡。
+          </h1>
+          <p>
+            一次整理原神祈願、星穹鐵道躍遷與絕區零調頻。網址授權只在同步當下使用，記錄不經過第三方伺服器。
+          </p>
+          <div className="hero-games" aria-label="已整理的遊戲">
+            {GAME_ORDER.map((game) => (
+              <span key={game}>
+                <GameMark game={game} small />
+                {GAME_META[game].name}
+              </span>
+            ))}
+          </div>
+        </div>
+        <div className="hero-ledger" aria-label="抽卡檔案總覽">
+          <div className="ledger-head">
+            <span>ARCHIVE / 001</span>
+            <span>{archive.source === "demo" ? "DEMO" : "LOCAL"}</span>
+          </div>
+          <strong>{formatCompact(gameRecords.length)}</strong>
+          <p>筆抽卡記錄</p>
+          <div className="ledger-rule" />
+          <dl>
+            <div><dt>高稀有度</dt><dd>{highCount}</dd></div>
+            <div><dt>遊戲</dt><dd>{gameCount || 0} / 3</dd></div>
+            <div><dt>帳號</dt><dd>{accountCount}</dd></div>
+          </dl>
+        </div>
+      </section>
+
+      {archive.source === "demo" && (
+        <aside className="demo-notice">
+          <span className="demo-notice__mark">示</span>
+          <div>
+            <strong>目前顯示示範資料</strong>
+            <p>匯入 UIGF，或在本機完整版按「同步記錄」，就會換成你的真實檔案。</p>
+          </div>
+          <button onClick={() => setSyncOpen(true)}>開始整理</button>
+        </aside>
+      )}
+
+      <nav className="game-tabs" aria-label="切換遊戲">
+        <button
+          className={gameFilter === "all" ? "is-active" : ""}
+          onClick={() => setGameFilter("all")}
+        >
+          全部遊戲 <span>{archive.records.length}</span>
+        </button>
+        {GAME_ORDER.map((game) => {
+          const count = archive.records.filter((record) => record.game === game).length;
+          return (
+            <button
+              key={game}
+              className={gameFilter === game ? "is-active" : ""}
+              onClick={() => setGameFilter(game)}
+            >
+              <GameMark game={game} small />
+              {GAME_META[game].name} <span>{count}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      <section className="stats-grid" aria-label="統計摘要">
+        <StatCard
+          eyebrow="總抽數"
+          value={formatCompact(gameRecords.length)}
+          note={`${midCount + highCount} 次四星／A 級以上`}
+          accent
+        />
+        <StatCard
+          eyebrow="高稀有度"
+          value={String(highCount)}
+          note={highCount ? `約每 ${Math.round(gameRecords.length / highCount)} 抽一次` : "尚無記錄"}
+        />
+        <StatCard
+          eyebrow="平均出金"
+          value={averagePity ? `${averagePity} 抽` : "—"}
+          note={completePityCount ? `依 ${completePityCount} 次完整區間計算` : "需要更多完整記錄"}
+        />
+        <StatCard
+          eyebrow="目前最深保底"
+          value={poolSummaries[0] ? `${Math.max(...poolSummaries.map((pool) => pool.current))} 抽` : "—"}
+          note={poolSummaries.length ? `${poolSummaries.length} 個卡池分組` : "尚無卡池資料"}
+        />
+      </section>
+
+      <section className="dashboard-grid">
+        <article className="panel chart-panel">
+          <div className="panel-heading">
+            <div>
+              <span className="section-index">01</span>
+              <div><h2>抽卡節奏</h2><p>近七個月的記錄分布</p></div>
+            </div>
+            <span className="panel-note">每柱代表一個月</span>
+          </div>
+          {gameRecords.length ? (
+            <div className="month-chart" role="img" aria-label="近七個月抽卡數量長條圖">
+              {monthly.map((bucket) => (
+                <div className="month-column" key={bucket.key}>
+                  <div className="month-value">{bucket.total || ""}</div>
+                  <div className="bar-track">
+                    <div
+                      className="bar-stack"
+                      style={{ height: `${Math.max(bucket.total ? 8 : 0, (bucket.total / maxMonth) * 100)}%` }}
+                    >
+                      {GAME_ORDER.map((game) => {
+                        const share = bucket.total ? (bucket.byGame[game] / bucket.total) * 100 : 0;
+                        return (
+                          <i
+                            key={game}
+                            style={{ height: `${share}%`, background: GAME_META[game].accent }}
+                            title={`${GAME_META[game].name}：${bucket.byGame[game]} 抽`}
+                          />
+                        );
+                      })}
+                    </div>
+                  </div>
+                  <span>{bucket.label}</span>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <EmptyBars />
+          )}
+          <div className="chart-legend">
+            {GAME_ORDER.map((game) => (
+              <span key={game}><i style={{ background: GAME_META[game].accent }} />{GAME_META[game].name}</span>
+            ))}
+          </div>
+        </article>
+
+        <article className="panel gold-panel">
+          <div className="panel-heading">
+            <div>
+              <span className="section-index">02</span>
+              <div><h2>最近出金</h2><p>高稀有度相遇紀錄</p></div>
+            </div>
+          </div>
+          <div className="gold-list">
+            {pityEvents.slice(0, 4).map(({ record, pity }) => (
+              <div className="gold-row" key={`${record.game}:${record.id}`}>
+                <GameMark game={record.game} />
+                <div>
+                  <strong>{record.name}</strong>
+                  <span>{getPoolLabel(record.game, record.gachaType)} · {record.time.slice(0, 10)}</span>
+                </div>
+                <div className="pity-ticket">
+                  <strong>{pity}</strong>
+                  <small>抽</small>
+                </div>
+              </div>
+            ))}
+          </div>
+        </article>
+      </section>
+
+      <section className="panel pity-panel">
+        <div className="panel-heading">
+          <div>
+            <span className="section-index">03</span>
+            <div><h2>保底進度</h2><p>依遊戲、帳號與共享保底卡池分開計算</p></div>
+          </div>
+          <span className="panel-note">依各卡池機制的參考上限</span>
+        </div>
+        <div className="pity-grid">
+          {poolSummaries.slice(0, 6).map((pool) => {
+            const percent = Math.min(100, (pool.current / pool.cap) * 100);
+            return (
+              <article className="pity-card" key={pool.key}>
+                <div className="pity-card__head">
+                  <GameMark game={pool.game} small />
+                  <div>
+                    <strong>{pool.label}</strong>
+                    <span>{GAME_META[pool.game].name} · 累計 {pool.total} 抽</span>
+                  </div>
+                  <b>{pool.current}<small> / {pool.cap}</small></b>
+                </div>
+                <div className="pity-track">
+                  <i
+                    style={{
+                      width: `${percent}%`,
+                      background: GAME_META[pool.game].accent,
+                    }}
+                  />
+                  <span style={{ left: "82%" }} title="進度參考線" />
+                </div>
+                <div className="pity-card__foot">
+                  <span>{pool.latestHigh ? `上次：${pool.latestHigh.name}` : "尚未出金"}</span>
+                  <span>距參考上限至多 {Math.max(0, pool.cap - pool.current)} 抽</span>
+                </div>
+              </article>
+            );
+          })}
+        </div>
+      </section>
+
+      <section className="panel records-panel">
+        <div className="records-heading">
+          <div className="panel-heading">
+            <div>
+              <span className="section-index">04</span>
+              <div><h2>記錄明細</h2><p>依名稱、種類或卡池快速尋找</p></div>
+            </div>
+          </div>
+          <div className="records-tools">
+            <label className="search-box">
+              <span aria-hidden="true">⌕</span>
+              <input
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                placeholder="搜尋名稱或卡池"
+                aria-label="搜尋抽卡記錄"
+              />
+            </label>
+            <div className="rank-filter" aria-label="稀有度篩選">
+              {(["all", "high", "mid"] as RankFilter[]).map((rank) => (
+                <button
+                  key={rank}
+                  className={rankFilter === rank ? "is-active" : ""}
+                  onClick={() => setRankFilter(rank)}
+                >
+                  {rank === "all" ? "全部" : rank === "high" ? "5★ / S" : "4★ / A"}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>遊戲</th>
+                <th>時間</th>
+                <th>獲得項目</th>
+                <th>稀有度</th>
+                <th>卡池</th>
+                <th>UID</th>
+              </tr>
+            </thead>
+            <tbody>
+              {filteredRecords.slice(0, visibleCount).map((record) => (
+                <RecordRow key={`${record.game}:${record.uid}:${record.id}`} record={record} />
+              ))}
+            </tbody>
+          </table>
+          {!filteredRecords.length && (
+            <div className="table-empty">找不到符合條件的記錄</div>
+          )}
+        </div>
+        <div className="table-footer">
+          <span>顯示 {Math.min(visibleCount, filteredRecords.length)} / {filteredRecords.length} 筆</span>
+          {visibleCount < filteredRecords.length && (
+            <button onClick={() => setVisibleCount((count) => count + 20)}>載入更多</button>
+          )}
+        </div>
+      </section>
+
+      <footer>
+        <div>
+          <span className="brand-glyph" aria-hidden="true">✦</span>
+          <div><strong>星塵檔案</strong><p>非官方本機工具，與 HoYoverse／米哈遊無關。</p></div>
+        </div>
+        <div className="footer-links">
+          <a href="https://uigf.org/zh/standards/uigf.html" target="_blank" rel="noreferrer">支援 UIGF v4.2 ↗</a>
+          <span>資料預設只保留在本機</span>
+          {status.available && <button onClick={shutdownService}>停止本機服務</button>}
+        </div>
+      </footer>
+
+      {syncOpen && (
+        <div className="modal-backdrop" role="presentation" onMouseDown={closeSyncModal}>
+          <section
+            className="sync-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="sync-title"
+            onMouseDown={(event) => event.stopPropagation()}
+          >
+            <button className="modal-close" onClick={closeSyncModal} aria-label="關閉同步視窗">×</button>
+            <span className="modal-kicker">LOCAL SYNC</span>
+            <h2 id="sync-title">把最新記錄收進檔案</h2>
+            <p className="modal-intro">先在遊戲內開啟一次抽卡歷史頁面，讓快取留下最新的臨時授權網址。</p>
+
+            <button
+              className="sync-choice sync-choice--primary"
+              onClick={() => handleSync(true)}
+              disabled={syncing}
+            >
+              <span className="sync-choice__icon">⌁</span>
+              <span><strong>{syncing ? "正在尋找並同步…" : "自動尋找三款遊戲"}</strong><small>掃描標準安裝位置，不需要貼網址</small></span>
+              <b>建議</b>
+            </button>
+
+            <div className="sync-divider"><span>或手動貼入</span></div>
+            <div className="manual-sync">
+              <div className="manual-games" aria-label="選擇網址所屬遊戲">
+                {GAME_ORDER.map((game) => (
+                  <button
+                    key={game}
+                    className={syncGame === game ? "is-active" : ""}
+                    onClick={() => setSyncGame(game)}
+                  >
+                    <GameMark game={game} small /> {GAME_META[game].name}
+                  </button>
+                ))}
+              </div>
+              <textarea
+                value={syncUrl}
+                onChange={(event) => setSyncUrl(event.target.value)}
+                placeholder="貼上包含 getGachaLog 的完整網址"
+                aria-label="抽卡歷史網址"
+                rows={3}
+              />
+              <button
+                className="button button--dark"
+                onClick={() => handleSync(false)}
+                disabled={syncing || !syncUrl.trim()}
+              >
+                使用這個網址同步
+              </button>
+            </div>
+
+            <aside className="security-note">
+              <span aria-hidden="true">✓</span>
+              <p><strong>臨時授權網址不會被保存</strong>只用來向官方 API 取得記錄，完成後立即從記憶體丟棄。</p>
+            </aside>
+            {!status.available && (
+              <p className="service-hint">這個預覽目前只能匯入檔案；請開啟下載包裡的「啟動星塵檔案」使用自動掃描。</p>
+            )}
+          </section>
+        </div>
+      )}
+
+      {toast && <div className="toast" role="status">{toast}</div>}
+    </main>
+  );
+}
+
+function RecordRow({ record }: { record: PullRecord }) {
+  return (
+    <tr>
+      <td><GameMark game={record.game} small /><span className="mobile-game-name">{GAME_META[record.game].name}</span></td>
+      <td><time>{record.time.slice(0, 10)}<small>{record.time.slice(11, 16)}</small></time></td>
+      <td><strong>{record.name}</strong><small>{record.itemType}</small></td>
+      <td><span className={`rarity rarity--${isHighRarity(record) ? "high" : isMidRarity(record) ? "mid" : "base"}`}>{getRarityLabel(record)}</span></td>
+      <td>{getPoolLabel(record.game, record.gachaType)}</td>
+      <td><code>{record.uid.replace(/^(\d{3})\d+(\d{2})$/, "$1•••$2")}</code></td>
+    </tr>
+  );
+}

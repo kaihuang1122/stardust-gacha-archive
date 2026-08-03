@@ -1,0 +1,55 @@
+import assert from "node:assert/strict";
+import { access, readFile } from "node:fs/promises";
+import test from "node:test";
+
+async function render() {
+  const workerUrl = new URL("../dist/server/index.js", import.meta.url);
+  workerUrl.searchParams.set("test", `${process.pid}-${Date.now()}`);
+  const { default: worker } = await import(workerUrl.href);
+
+  return worker.fetch(
+    new Request("http://localhost/", { headers: { accept: "text/html" } }),
+    {
+      ASSETS: { fetch: async () => new Response("Not found", { status: 404 }) },
+    },
+    { waitUntil() {}, passThroughOnException() {} },
+  );
+}
+
+test("server-renders the finished Traditional Chinese archive", async () => {
+  const response = await render();
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get("content-type") ?? "", /^text\/html\b/i);
+
+  const html = await response.text();
+  assert.match(html, /<html lang="zh-Hant">/i);
+  assert.match(html, /星塵檔案/);
+  assert.match(html, /本機抽卡檔案館/);
+  assert.match(html, /同步記錄/);
+  assert.match(html, /支援 UIGF v4\.2/);
+  assert.match(html, /og\.png/);
+  assert.doesNotMatch(html, /codex-preview|react-loading-skeleton|Starter Project/i);
+});
+
+test("keeps secrets out of persistent browser state", async () => {
+  const [component, uigf, packageJson] = await Promise.all([
+    readFile(new URL("../app/components/GachaArchive.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/lib/uigf.ts", import.meta.url), "utf8"),
+    readFile(new URL("../package.json", import.meta.url), "utf8"),
+  ]);
+
+  assert.match(component, /臨時授權網址不會被保存/);
+  assert.match(component, /localStorage\.setItem\(LOCAL_CACHE_KEY, JSON\.stringify\(toUigf/);
+  assert.doesNotMatch(component, /localStorage\.setItem\([^\n]*(authkey|syncUrl)/i);
+  assert.match(uigf, /version:\s*"v4\.2"/);
+  assert.match(uigf, /record\.uigfGachaType/);
+  assert.doesNotMatch(packageJson, /react-loading-skeleton/);
+});
+
+test("ships the local static build and social card", async () => {
+  await Promise.all([
+    access(new URL("../release/app/index.html", import.meta.url)),
+    access(new URL("../release/app/assets/", import.meta.url)),
+    access(new URL("../public/og.png", import.meta.url)),
+  ]);
+});

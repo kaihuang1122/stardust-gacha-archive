@@ -1,0 +1,154 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { getMonthlyBuckets, getPityEvents } from "../app/lib/stats";
+import {
+  getPityCap,
+  getRarityLabel,
+  isHighRarity,
+  isMidRarity,
+} from "../app/lib/types";
+import {
+  archiveFromUigf,
+  parseUigf,
+  toCsv,
+  toUigf,
+} from "../app/lib/uigf";
+
+function fixture() {
+  return {
+    info: {
+      export_timestamp: "1785772800",
+      export_app: "資料層測試",
+      export_app_version: "1.0.0",
+      version: "v4.2",
+    },
+    hk4e: [{
+      uid: "900000001",
+      timezone: 8,
+      lang: "zh-tw",
+      list: [{
+        uigf_gacha_type: "301",
+        gacha_type: "301",
+        item_id: "10000089",
+        count: "2",
+        time: "2026-08-01 12:00:00",
+        name: "測試角色",
+        item_type: "角色",
+        rank_type: "5",
+        id: "1736000000000000001",
+      }],
+    }],
+    hkrpg: [{
+      uid: "800000001",
+      timezone: 8,
+      lang: "zh-tw",
+      list: [{
+        gacha_id: "test-11",
+        gacha_type: "11",
+        item_id: "1308",
+        count: "1",
+        time: "2026-08-02 12:00:00",
+        name: "測試角色",
+        item_type: "角色",
+        rank_type: "5",
+        id: "1736000000000000002",
+      }],
+    }],
+    nap: [{
+      uid: "1300000001",
+      timezone: 8,
+      lang: "zh-tw",
+      list: [{
+        gacha_id: "test-2",
+        gacha_type: "2",
+        item_id: "1211",
+        count: "1",
+        time: "2026-08-03 12:00:00",
+        name: "測試代理人",
+        item_type: "代理人",
+        rank_type: "4",
+        id: "1736000000000000003",
+      }],
+    }],
+  };
+}
+
+function clone<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+test("strictly parses and round-trips all three UIGF games", () => {
+  const normalized = parseUigf(fixture());
+  const archive = archiveFromUigf(normalized, "import");
+  assert.equal(archive.records.length, 3);
+  assert.equal(archive.accounts.length, 3);
+  assert.equal(archive.records.find((record) => record.game === "hk4e")?.count, "2");
+
+  const zzz = archive.records.find((record) => record.game === "nap");
+  assert.ok(zzz);
+  assert.equal(isHighRarity(zzz), true);
+  assert.equal(isMidRarity(zzz), false);
+  assert.equal(getRarityLabel(zzz), "S");
+  assert.equal(getPityEvents(archive.records).some((event) => event.record.game === "nap"), true);
+
+  const exported = toUigf(archive);
+  assert.equal(exported.hk4e?.[0].list[0].count, "2");
+  assert.equal(exported.hkrpg?.[0].list[0].gacha_id, "test-11");
+});
+
+test("normalizes legacy Genshin pool 400 and merges duplicate account blocks", () => {
+  const input = fixture();
+  input.hk4e[0].list[0].gacha_type = "400";
+  input.hk4e[0].list[0].uigf_gacha_type = "400";
+  const second = clone(input.hk4e[0]);
+  second.list[0].id = "1736000000000000004";
+  second.list[0].time = "2026-08-04 12:00:00";
+  input.hk4e.push(second);
+
+  const normalized = parseUigf(input);
+  assert.equal(normalized.hk4e?.[0].list[0].uigf_gacha_type, "301");
+  const archive = archiveFromUigf(normalized, "import");
+  assert.equal(archive.accounts.filter((account) => account.game === "hk4e").length, 1);
+  assert.equal(archive.records.filter((record) => record.game === "hk4e").length, 2);
+});
+
+test("rejects lossy IDs, invalid dates, pool types, and missing Star Rail gacha_id", () => {
+  const numericId = clone(fixture());
+  (numericId.nap[0].list[0] as { id: unknown }).id = 1736000000000000000;
+  assert.throws(() => parseUigf(numericId), /不可使用可能失真的 JSON 數字/);
+
+  const invalidDate = clone(fixture());
+  invalidDate.hk4e[0].list[0].time = "2026-02-30 12:00:00";
+  assert.throws(() => parseUigf(invalidDate), /日期時間必須有效/);
+
+  const invalidPool = clone(fixture());
+  invalidPool.nap[0].list[0].gacha_type = "5001";
+  assert.throws(() => parseUigf(invalidPool), /不支援卡池類型/);
+
+  const missingGachaId = clone(fixture());
+  delete (missingGachaId.hkrpg[0].list[0] as { gacha_id?: string }).gacha_id;
+  assert.throws(() => parseUigf(missingGachaId), /gacha_id.*必須是非空字串/);
+});
+
+test("preserves spreadsheet identifiers and blocks ordinary CSV formulas", () => {
+  const archive = archiveFromUigf(fixture(), "import");
+  archive.records[0].name = "=HYPERLINK(\"https://example.invalid\")";
+  const csv = toCsv(archive.records);
+  assert.match(csv, /"=""1736000000000000001"""/);
+  assert.match(csv, /"=""10000089"""/);
+  assert.match(csv, /"'=HYPERLINK/);
+  assert.match(csv, /item_id,count,id/);
+});
+
+test("uses the correct pool reference caps and stable calendar months", () => {
+  assert.equal(getPityCap("hk4e", "100"), 20);
+  assert.equal(getPityCap("hk4e", "302"), 80);
+  assert.equal(getPityCap("hkrpg", "2"), 50);
+  assert.equal(getPityCap("hkrpg", "22"), 80);
+  assert.equal(getPityCap("nap", "5"), 80);
+
+  const archive = archiveFromUigf(fixture(), "import");
+  archive.records[0].time = "2026-01-01 00:00:00";
+  const months = getMonthlyBuckets([archive.records[0]], 3);
+  assert.deepEqual(months.map((bucket) => bucket.key), ["2025-11", "2025-12", "2026-01"]);
+});
