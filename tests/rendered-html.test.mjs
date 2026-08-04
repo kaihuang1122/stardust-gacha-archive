@@ -46,6 +46,18 @@ test("keeps secrets out of persistent browser state", async () => {
   assert.doesNotMatch(packageJson, /react-loading-skeleton/);
 });
 
+test("offers a separate automatic sync action for each game", async () => {
+  const component = await readFile(
+    new URL("../app/components/GachaArchive.tsx", import.meta.url),
+    "utf8",
+  );
+
+  assert.match(component, /GAME_ORDER\.map\(\(game\) =>[\s\S]*handleSync\(true, game\)/);
+  assert.match(component, /automatic \? \{ game: targetGame \}/);
+  assert.match(component, /每次只掃描你選的一款遊戲/);
+  assert.doesNotMatch(component, /自動尋找可用遊戲/);
+});
+
 test("ships the local static build and social card", async () => {
   await Promise.all([
     access(new URL("../release/app/index.html", import.meta.url)),

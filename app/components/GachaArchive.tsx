@@ -123,6 +123,7 @@ export default function GachaArchive() {
   const [syncUrl, setSyncUrl] = useState("");
   const [syncGame, setSyncGame] = useState<GameKey>("hk4e");
   const [syncing, setSyncing] = useState(false);
+  const [syncingGame, setSyncingGame] = useState<GameKey | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -255,9 +256,13 @@ export default function GachaArchive() {
     }
   };
 
-  const handleSync = async (automatic: boolean) => {
+  const handleSync = async (automatic: boolean, automaticGame?: GameKey) => {
     if (!status.available) {
       setToast("請用「啟動星塵檔案」開啟本機完整版後再同步");
+      return;
+    }
+    if (automatic && !automaticGame) {
+      setToast("請選擇要自動同步的遊戲");
       return;
     }
     if (!automatic && !syncUrl.trim()) {
@@ -265,13 +270,15 @@ export default function GachaArchive() {
       return;
     }
 
+    const targetGame = automaticGame ?? syncGame;
     setSyncing(true);
+    setSyncingGame(automatic ? targetGame : null);
     try {
       const response = await fetch("/api/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(
-          automatic ? {} : { url: syncUrl.trim(), game: syncGame },
+          automatic ? { game: targetGame } : { url: syncUrl.trim(), game: syncGame },
         ),
       });
       const json = await response.json().catch(() => ({}));
@@ -306,6 +313,7 @@ export default function GachaArchive() {
       setToast(error instanceof Error ? error.message : "同步失敗");
     } finally {
       setSyncing(false);
+      setSyncingGame(null);
       setSyncUrl("");
     }
   };
@@ -690,15 +698,32 @@ export default function GachaArchive() {
             <h2 id="sync-title">把最新記錄收進檔案</h2>
             <p className="modal-intro">先在遊戲內開啟一次抽卡歷史頁面，讓快取留下最新的臨時授權網址。</p>
 
-            <button
-              className="sync-choice sync-choice--primary"
-              onClick={() => handleSync(true)}
-              disabled={syncing}
-            >
-              <span className="sync-choice__icon">⌁</span>
-              <span><strong>{syncing ? "正在尋找並同步…" : "自動尋找可用遊戲"}</strong><small>只同步找到的遊戲；未安裝或未開頁面會略過</small></span>
-              <b>建議</b>
-            </button>
+            <div className="auto-sync">
+              <div className="auto-sync__heading">
+                <span><strong>從本機自動尋找</strong><small>每次只掃描你選的一款遊戲</small></span>
+                <b>建議</b>
+              </div>
+              <div className="auto-sync__games" role="group" aria-label="選擇要自動同步的遊戲">
+                {GAME_ORDER.map((game) => (
+                  <button
+                    key={game}
+                    onClick={() => handleSync(true, game)}
+                    disabled={syncing}
+                    aria-label={`自動尋找並同步${GAME_META[game].name}`}
+                    aria-busy={syncingGame === game}
+                  >
+                    <GameMark game={game} small />
+                    <span>
+                      <strong>{GAME_META[game].name}</strong>
+                      <small>{syncingGame === game ? "正在尋找並同步…" : "只找這款遊戲"}</small>
+                    </span>
+                  </button>
+                ))}
+              </div>
+              <p className="visually-hidden" role="status" aria-live="polite">
+                {syncingGame ? `正在尋找並同步${GAME_META[syncingGame].name}` : ""}
+              </p>
+            </div>
 
             <div className="sync-divider"><span>或手動貼入</span></div>
             <div className="manual-sync">

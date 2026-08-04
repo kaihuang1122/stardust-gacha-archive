@@ -35,6 +35,7 @@ function Resolve-CapturedGachaUrl {
 
 function Find-CapturedGachaUrl {
     param($Game, $DiagnosticId)
+    $script:ScannedGames += $Game
     switch ($script:Scenario) {
         "one_found" {
             if ($Game -eq "hk4e") { throw "simulated inaccessible install" }
@@ -75,6 +76,7 @@ function Merge-UigfArchives {
 }
 
 $script:LastSyncAt = $null
+$script:ScannedGames = @()
 $baseArchive = [pscustomobject]@{ marker = "base" }
 
 $script:Scenario = "one_found"
@@ -84,6 +86,13 @@ Assert-True ($one.Results.Count -eq 3) "Automatic all-game results did not repor
 Assert-True (($one.Results | Where-Object game -eq "hkrpg").status -eq "synced") "The discovered game was not synced."
 Assert-True (($one.Results | Where-Object game -eq "nap").status -eq "not_found") "A missing game was not skipped."
 Assert-True (($one.Results | Where-Object game -eq "hk4e").status -eq "scan_failed") "A scan exception was not isolated."
+
+$script:ScannedGames = @()
+$targeted = Invoke-ArchiveSync -Body ([pscustomobject]@{ game = "hkrpg" }) -BaseArchive $baseArchive -DiagnosticId "diag-targeted"
+Assert-True ($script:ScannedGames.Count -eq 1) "Targeted automatic sync scanned more than one game."
+Assert-True ($script:ScannedGames[0] -eq "hkrpg") "Targeted automatic sync scanned the wrong game."
+Assert-True ($targeted.Results.Count -eq 1) "Targeted automatic sync reported unrelated games."
+Assert-True ($targeted.Results[0].game -eq "hkrpg") "Targeted automatic sync returned the wrong game."
 
 $script:Scenario = "partial_stale"
 $partial = Invoke-ArchiveSync -Body ([pscustomobject]@{}) -BaseArchive $baseArchive -DiagnosticId "diag-partial"
@@ -108,4 +117,4 @@ try {
 }
 Assert-True $manualFailed "Manual single-URL sync did not remain fail-fast."
 
-Write-Output "auto sync regression: missing games skip, stale isolation, all-failed error, and manual fail-fast passed"
+Write-Output "auto sync regression: targeted single-game scan, missing games skip, stale isolation, all-failed error, and manual fail-fast passed"
