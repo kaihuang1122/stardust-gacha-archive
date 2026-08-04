@@ -9,7 +9,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = "Stop"
 
 $script:ServiceName = "StarDustArchive"
-$script:ServiceVersion = "1.0.0"
+$script:ServiceVersion = "1.0.1"
 $script:UigfVersion = "v4.2"
 $script:BindAddress = "127.0.0.1"
 $script:Port = 27183
@@ -974,15 +974,64 @@ function Get-OfficialEndpointGame {
         [string]::Equals($path, "/gacha_info/api/getGachaLog", [StringComparison]::OrdinalIgnoreCase)) {
         return "hk4e"
     }
-    if (($hostName -match '^public-operation-hkrpg(?:-sg)?\.(?:mihoyo\.com|hoyoverse\.com)$') -and
-        [string]::Equals($path, "/common/gacha_record/api/getGachaLog", [StringComparison]::OrdinalIgnoreCase)) {
-        return "hkrpg"
+    if ($hostName -match '^public-operation-hkrpg(?:-sg)?\.(?:mihoyo\.com|hoyoverse\.com)$') {
+        foreach ($allowedPath in @(
+            "/common/hkrpg_gacha_record/api/getGachaLog",
+            "/common/hkrpg_gacha_record/api/getLdGachaLog",
+            "/common/gacha_record/api/getLdGachaLog",
+            "/common/gacha_record/api/getGachaLog"
+        )) {
+            if ([string]::Equals($path, $allowedPath, [StringComparison]::OrdinalIgnoreCase)) {
+                return "hkrpg"
+            }
+        }
     }
     if (($hostName -match '^public-operation-nap(?:-sg)?\.(?:mihoyo\.com|hoyoverse\.com)$') -and
         [string]::Equals($path, "/common/gacha_record/api/getGachaLog", [StringComparison]::OrdinalIgnoreCase)) {
         return "nap"
     }
     return ""
+}
+
+function Get-TrustedGachaPageGame {
+    param([Parameter(Mandatory = $true)][Uri]$Uri)
+
+    $hostName = $Uri.DnsSafeHost.TrimEnd('.').ToLowerInvariant()
+    $path = $Uri.AbsolutePath.TrimEnd('/')
+    $trustedHost = $hostName -in @(
+        "gs.hoyoverse.com",
+        "webstatic-sea.hoyoverse.com",
+        "webstatic.mihoyo.com"
+    )
+    $knownPrefix = "/hkrpg/event/e20211215gacha"
+    if ($trustedHost -and
+        $path.StartsWith($knownPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        $suffix = $path.Substring($knownPrefix.Length)
+        if (($suffix.Length -le 160) -and
+            ($suffix -match '^[-a-z0-9._/]*$') -and
+            (-not $suffix.Contains(".."))) {
+            return "hkrpg"
+        }
+    }
+    return ""
+}
+
+function ConvertTo-OfficialGachaApiUri {
+    param(
+        [Parameter(Mandatory = $true)][Uri]$SourceUri,
+        [Parameter(Mandatory = $true)][ValidateSet("hkrpg")][string]$Game
+    )
+
+    $sourceHost = $SourceUri.DnsSafeHost.TrimEnd('.').ToLowerInvariant()
+    $hostName = if ($sourceHost.EndsWith(".mihoyo.com", [StringComparison]::OrdinalIgnoreCase)) {
+        "public-operation-hkrpg.mihoyo.com"
+    } else {
+        "public-operation-hkrpg-sg.hoyoverse.com"
+    }
+    $builder = New-Object UriBuilder -ArgumentList "https", $hostName, 443, "/common/hkrpg_gacha_record/api/getGachaLog"
+    $builder.Query = $SourceUri.Query.TrimStart('?')
+    $builder.Fragment = ""
+    return $builder.Uri
 }
 
 function Resolve-CapturedGachaUrl {
@@ -1005,6 +1054,13 @@ function Resolve-CapturedGachaUrl {
     }
 
     $game = Get-OfficialEndpointGame -Uri $uri
+    if ([string]::IsNullOrWhiteSpace($game)) {
+        $pageGame = Get-TrustedGachaPageGame -Uri $uri
+        if (-not [string]::IsNullOrWhiteSpace($pageGame)) {
+            $uri = ConvertTo-OfficialGachaApiUri -SourceUri $uri -Game $pageGame
+            $game = $pageGame
+        }
+    }
     if ([string]::IsNullOrWhiteSpace($game)) {
         Throw-PublicError -Status 400 -Code "untrusted_gacha_url" -Message "網址不在允許的官方抽卡 host/path 白名單。"
     }
@@ -1131,6 +1187,13 @@ function New-GachaPageUri {
     }
 
     $builder = New-Object UriBuilder -ArgumentList $Captured.Uri
+    if ($Captured.Game -eq "hkrpg") {
+        if ($PoolType -in @("21", "22")) {
+            $builder.Path = "/common/hkrpg_gacha_record/api/getLdGachaLog"
+        } else {
+            $builder.Path = "/common/hkrpg_gacha_record/api/getGachaLog"
+        }
+    }
     $builder.Query = ConvertTo-QueryString -Values $query
     return $builder.Uri
 }
@@ -1266,11 +1329,58 @@ function Get-StandardGameMetadata {
     }
 }
 
+function Get-UserProfileRoot {
+    $candidates = New-Object System.Collections.ArrayList
+    $folderPath = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
+    if (-not [string]::IsNullOrWhiteSpace($folderPath)) {
+        [void]$candidates.Add($folderPath)
+    }
+
+    $environmentProfile = [Environment]::GetEnvironmentVariable("USERPROFILE", "Process")
+    if (-not [string]::IsNullOrWhiteSpace($environmentProfile)) {
+        [void]$candidates.Add($environmentProfile)
+    }
+
+    $localAppData = [Environment]::GetEnvironmentVariable("LOCALAPPDATA", "Process")
+    if (-not [string]::IsNullOrWhiteSpace($localAppData)) {
+        try {
+            [void]$candidates.Add([IO.Path]::GetFullPath((Join-Path $localAppData "..\..")))
+        } catch {
+            # Ignore malformed environment values and continue to other fallbacks.
+        }
+    }
+
+    $homeDrive = [Environment]::GetEnvironmentVariable("HOMEDRIVE", "Process")
+    $homePath = [Environment]::GetEnvironmentVariable("HOMEPATH", "Process")
+    if ((-not [string]::IsNullOrWhiteSpace($homeDrive)) -and
+        (-not [string]::IsNullOrWhiteSpace($homePath))) {
+        [void]$candidates.Add("$homeDrive$homePath")
+    }
+
+    $seen = @{}
+    foreach ($candidate in $candidates) {
+        try {
+            $fullPath = [IO.Path]::GetFullPath([string]$candidate)
+        } catch {
+            continue
+        }
+        if ((-not $seen.ContainsKey($fullPath)) -and
+            (Test-Path -LiteralPath $fullPath -PathType Container)) {
+            return $fullPath
+        }
+        $seen[$fullPath] = $true
+    }
+    return ""
+}
+
 function Get-StandardGameLogs {
     param([Parameter(Mandatory = $true)][ValidateSet("hk4e", "hkrpg", "nap")][string]$Game)
 
     $metadata = Get-StandardGameMetadata -Game $Game
-    $profile = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
+    $profile = Get-UserProfileRoot
+    if ([string]::IsNullOrWhiteSpace($profile)) {
+        return @()
+    }
     $localLow = Join-Path $profile "AppData\LocalLow"
     $paths = New-Object System.Collections.ArrayList
     foreach ($vendor in @("miHoYo", "HoYoverse", "Cognosphere")) {
@@ -1403,7 +1513,8 @@ function Get-ValidatedDataPathsFromLog {
 function Get-BoundedCacheCandidates {
     param([Parameter(Mandatory = $true)][string[]]$DataPaths)
 
-    $files = New-Object System.Collections.ArrayList
+    $priorityFiles = New-Object System.Collections.ArrayList
+    $recentFiles = New-Object System.Collections.ArrayList
     $seen = @{}
     foreach ($dataPath in @($DataPaths | Select-Object -First 4)) {
         $webCaches = Join-Path $dataPath "webCaches"
@@ -1424,18 +1535,32 @@ function Get-BoundedCacheCandidates {
                 if (-not (Test-Path -LiteralPath $cacheData -PathType Container)) {
                     continue
                 }
+                # Chromium's active gacha cache key is commonly stored in data_2.
+                # These block files can keep an old LastWriteTime until the webview
+                # flushes metadata, so they must not compete with newer f_* entries.
+                foreach ($fileName in @("data_2", "data_1", "data_3", "data_0")) {
+                    $filePath = Join-Path $cacheData $fileName
+                    if ((Test-Path -LiteralPath $filePath -PathType Leaf) -and
+                        (-not $seen.ContainsKey($filePath))) {
+                        $seen[$filePath] = $true
+                        [void]$priorityFiles.Add((Get-Item -LiteralPath $filePath))
+                    }
+                }
+
                 foreach ($file in @(Get-ChildItem -LiteralPath $cacheData -File -ErrorAction SilentlyContinue |
-                    Where-Object { $_.Name -match '^(data_[0-9]+|f_[0-9a-f]+)$' } |
+                    Where-Object { $_.Name -match '^f_[0-9a-f]+$' } |
                     Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 12)) {
                     if (-not $seen.ContainsKey($file.FullName)) {
                         $seen[$file.FullName] = $true
-                        [void]$files.Add($file)
+                        [void]$recentFiles.Add($file)
                     }
                 }
             }
         }
     }
-    return @($files.ToArray() | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 36)
+    $priority = @($priorityFiles.ToArray() | Select-Object -First 32)
+    $recent = @($recentFiles.ToArray() | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 32)
+    return @($priority + $recent)
 }
 
 function Find-ValidGachaUrlInText {
@@ -1458,7 +1583,7 @@ function Find-ValidGachaUrlInText {
 
     for ($index = $matches.Count - 1; $index -ge 0; $index--) {
         $candidate = $matches[$index].Value.TrimEnd('.', ',', ';', '}', ']', ')')
-        if ($candidate -notmatch '(?i)getGachaLog') {
+        if ($candidate -notmatch '(?i)(?:getGachaLog|authkey(?:=|%3d))') {
             continue
         }
         try {
@@ -1511,7 +1636,8 @@ function Find-CapturedGachaUrl {
     $cacheFiles = @(Get-BoundedCacheCandidates -DataPaths @($dataPaths.ToArray()))
     foreach ($cacheFile in $cacheFiles) {
         if ($remainingBudget -le 0) { break }
-        $limit = [Math]::Min(8MB, $remainingBudget)
+        $perFileLimit = if ($cacheFile.Name -match '^data_[0-9]+$') { 32MB } else { 8MB }
+        $limit = [Math]::Min($perFileLimit, $remainingBudget)
         try {
             $text = Read-BoundedFileTailText -Path $cacheFile.FullName -MaximumBytes $limit
         } catch {
@@ -1669,7 +1795,13 @@ function Invoke-ArchiveSync {
             $games = @($requestedGame)
         }
         foreach ($game in $games) {
-            $captured = Find-CapturedGachaUrl -Game $game
+            try {
+                $captured = Find-CapturedGachaUrl -Game $game
+            } catch {
+                # A missing/inaccessible installation must not prevent the
+                # other games from being discovered during automatic sync.
+                $captured = $null
+            }
             if ($null -ne $captured) {
                 [void]$capturedItems.Add($captured)
             }

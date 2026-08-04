@@ -697,7 +697,7 @@ export default function GachaArchive() {
               <textarea
                 value={syncUrl}
                 onChange={(event) => setSyncUrl(event.target.value)}
-                placeholder="貼上包含 getGachaLog 的完整網址"
+                placeholder="貼上抽卡歷史頁的完整網址"
                 aria-label="抽卡歷史網址"
                 rows={3}
               />
