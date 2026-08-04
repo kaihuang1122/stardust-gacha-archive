@@ -70,6 +70,22 @@ test("provides a game-qualified account selector for the whole dashboard", async
   assert.match(component, /UID \{maskUid\(pool\.uid\)\}/);
 });
 
+test("offers explicit full, current-game, and current-account UIGF exports", async () => {
+  const component = await readFile(
+    new URL("../app/components/GachaArchive.tsx", import.meta.url),
+    "utf8",
+  );
+
+  assert.match(component, /<strong>完整檔案<\/strong>/);
+  assert.match(component, /<strong>目前遊戲<\/strong>/);
+  assert.match(component, /<strong>目前帳號<\/strong>/);
+  assert.match(component, /scopeArchiveForUigf\(archive, \{ kind: "game"/);
+  assert.match(component, /kind: "account"/);
+  assert.match(component, /CSV 完整檔案/);
+  assert.match(component, /privateAccountFileLabel\(selectedAccount\.uid\)/);
+  assert.doesNotMatch(component, /filenameScope\s*=.*\$\{selectedAccount\.uid\}/);
+});
+
 test("ships the local static build and social card", async () => {
   await Promise.all([
     access(new URL("../release/app/index.html", import.meta.url)),

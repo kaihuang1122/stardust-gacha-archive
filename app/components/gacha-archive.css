@@ -200,27 +200,65 @@ button {
   top: calc(100% + 8px);
   right: 0;
   z-index: 20;
-  min-width: 160px;
-  padding: 6px;
+  width: min(310px, calc(100vw - 30px));
+  max-height: min(520px, calc(100vh - 90px));
+  overflow-y: auto;
+  padding: 8px;
   border: 1px solid var(--line);
   border-radius: 9px;
   background: var(--surface-strong);
   box-shadow: var(--shadow);
 }
 
-.export-menu__panel button {
+.export-menu__heading {
+  display: block;
+  padding: 5px 10px 7px;
+  color: #777b77;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+}
+
+.export-menu__heading--divider {
+  margin-top: 5px;
+  padding-top: 11px;
+  border-top: 1px solid var(--line);
+}
+
+.export-menu__panel .export-menu__item {
   width: 100%;
+  min-height: 54px;
   border: 0;
   border-radius: 6px;
   background: transparent;
-  padding: 10px;
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 3px;
   text-align: left;
-  font-size: 12px;
   cursor: pointer;
 }
 
-.export-menu__panel button:hover {
+.export-menu__item strong {
+  color: var(--ink);
+  font-size: 12px;
+}
+
+.export-menu__item small {
+  color: #777b77;
+  font-size: 10px;
+  line-height: 1.35;
+}
+
+.export-menu__panel .export-menu__item:hover:not(:disabled) {
   background: var(--paper);
+}
+
+.export-menu__panel .export-menu__item:disabled {
+  cursor: not-allowed;
+  opacity: 0.48;
 }
 
 .hero {
@@ -1487,13 +1525,28 @@ footer p {
   }
 
   .brand small,
-  .topbar-actions .button--ghost,
-  .export-menu {
+  .topbar-actions .import-button {
     display: none;
   }
 
+  .export-menu > summary {
+    min-width: 44px;
+    min-height: 44px;
+    padding: 0 10px;
+    font-size: 11px;
+  }
+
+  .export-menu__panel {
+    position: fixed;
+    top: 66px;
+    right: 15px;
+    left: 15px;
+    width: auto;
+    max-height: calc(100vh - 81px);
+  }
+
   .button--primary {
-    min-height: 36px;
+    min-height: 44px;
     padding: 0 12px;
     font-size: 11px;
   }

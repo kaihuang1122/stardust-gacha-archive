@@ -21,7 +21,7 @@ try {
   assert.equal(status.response.status, 200);
   assert.equal(status.json.ok, true);
   assert.equal(status.json.service, "StarDustArchive");
-  assert.equal(status.json.serviceVersion, "1.0.4");
+  assert.equal(status.json.serviceVersion, "1.0.5");
   assert.equal(status.json.bind, new URL(baseUrl).host);
   assert.equal(status.json.staticReady, true);
   assert.equal(status.json.diagnostics.enabled, true);

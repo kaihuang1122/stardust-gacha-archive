@@ -8,6 +8,7 @@ import {
   maskUid,
   normalizeAccountFilter,
 } from "../app/lib/accounts";
+import { scopeArchiveForUigf } from "../app/lib/export-scope";
 import { getMonthlyBuckets, getPityEvents, getPoolSummaries } from "../app/lib/stats";
 import {
   getPityCap,
@@ -146,6 +147,59 @@ test("keeps same-game accounts separate and scopes every record by game plus UID
     getPoolSummaries(archive.records).some((pool) => pool.uid === "900000002"),
     true,
   );
+});
+
+test("scopes UIGF exports by all data, current game, or exact account", () => {
+  const input = fixture();
+  const second = clone(input.hk4e[0]);
+  second.uid = "900000002";
+  second.list[0].name = "Second account five star";
+  second.list[0].time = "2026-08-04 12:00:00";
+
+  const lowerRarity = clone(second.list[0]);
+  lowerRarity.id = "1736000000000000005";
+  lowerRarity.item_id = "10000001";
+  lowerRarity.name = "Unrelated search term";
+  lowerRarity.rank_type = "3";
+  lowerRarity.time = "2026-08-04 12:01:00";
+  second.list.push(lowerRarity);
+  input.hk4e.push(second);
+
+  const archive = archiveFromUigf(parseUigf(input), "import");
+  const accountKey = getAccountKey({ game: "hk4e", uid: "900000002" });
+
+  const all = scopeArchiveForUigf(archive, { kind: "all" });
+  assert.equal(all, archive);
+
+  const game = scopeArchiveForUigf(archive, { kind: "game", game: "hk4e" });
+  assert.equal(game.accounts.length, 2);
+  assert.equal(game.records.length, 3);
+  assert.equal(game.accounts.every((account) => account.game === "hk4e"), true);
+  assert.equal(game.records.every((record) => record.game === "hk4e"), true);
+  assert.equal(game.records.some((record) => record.rank === 3), true);
+  const gameExport = toUigf(game);
+  assert.deepEqual(gameExport.hk4e?.map((account) => account.uid), [
+    "900000001",
+    "900000002",
+  ]);
+  assert.equal(gameExport.hkrpg, undefined);
+  assert.equal(gameExport.nap, undefined);
+
+  const account = scopeArchiveForUigf(archive, {
+    kind: "account",
+    account: accountKey,
+  });
+  assert.equal(account.accounts.length, 1);
+  assert.equal(account.records.length, 2);
+  assert.equal(account.accounts[0].uid, "900000002");
+  assert.equal(account.records.every((record) => record.uid === "900000002"), true);
+  assert.equal(account.records.some((record) => record.rank === 3), true);
+  const accountExport = toUigf(account);
+  assert.equal(accountExport.hk4e?.length, 1);
+  assert.equal(accountExport.hk4e?.[0].uid, "900000002");
+  assert.equal(accountExport.hk4e?.[0].list.length, 2);
+  assert.equal(accountExport.hkrpg, undefined);
+  assert.equal(accountExport.nap, undefined);
 });
 
 test("rejects lossy IDs, invalid dates, pool types, and missing Star Rail gacha_id", () => {

@@ -36,12 +36,14 @@ import {
   toCsv,
   toUigf,
 } from "../lib/uigf";
+import { scopeArchiveForUigf } from "../lib/export-scope";
 import "./gacha-archive.css";
 
 const GAME_ORDER: GameKey[] = ["hk4e", "hkrpg", "nap"];
 const LOCAL_CACHE_KEY = "stardust-archive-uigf-v4";
 
 type RankFilter = "all" | "high" | "mid";
+type UigfExportTarget = "all" | "game" | "account";
 
 function downloadText(filename: string, content: string, type: string) {
   const blob = new Blob([content], { type });
@@ -49,8 +51,10 @@ function downloadText(filename: string, content: string, type: string) {
   const anchor = document.createElement("a");
   anchor.href = url;
   anchor.download = filename;
+  document.body.append(anchor);
   anchor.click();
-  URL.revokeObjectURL(url);
+  anchor.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 0);
 }
 
 function formatRelativeTime(value: string | null): string {
@@ -67,6 +71,12 @@ function formatRelativeTime(value: string | null): string {
 
 function formatCompact(value: number): string {
   return new Intl.NumberFormat("zh-TW").format(value);
+}
+
+function privateAccountFileLabel(uid: string): string {
+  const value = uid.trim();
+  if (value.length <= 5) return "UID";
+  return `UID-${value.slice(0, 3)}-${value.slice(-2)}`;
 }
 
 function sourceLabel(source: ArchiveState["source"]): string {
@@ -199,6 +209,22 @@ export default function GachaArchive() {
     () => getScopedRecords(archive.records, gameFilter, effectiveAccountFilter),
     [archive.records, effectiveAccountFilter, gameFilter],
   );
+  const selectedAccount = effectiveAccountFilter === ALL_ACCOUNTS
+    ? undefined
+    : archive.accounts.find((account) => getAccountKey(account) === effectiveAccountFilter);
+  const gameExportRecords = gameFilter === "all"
+    ? []
+    : getScopedRecords(archive.records, gameFilter, ALL_ACCOUNTS);
+  const accountExportRecords = selectedAccount
+    ? getScopedRecords(archive.records, selectedAccount.game, effectiveAccountFilter)
+    : [];
+  const exportUnavailable = archive.source === "demo" || !archive.records.length || syncing;
+  const gameExportUnavailable = exportUnavailable
+    || gameFilter === "all"
+    || !gameExportRecords.length;
+  const accountExportUnavailable = exportUnavailable
+    || !selectedAccount
+    || !accountExportRecords.length;
   const pityEvents = useMemo(() => getPityEvents(gameRecords), [gameRecords]);
   const poolSummaries = useMemo(() => getPoolSummaries(gameRecords), [gameRecords]);
   const monthly = useMemo(() => getMonthlyBuckets(gameRecords), [gameRecords]);
@@ -371,20 +397,59 @@ export default function GachaArchive() {
     }
   };
 
-  const exportUigf = async () => {
+  const exportUigf = (target: UigfExportTarget) => {
     if (archive.source === "demo") {
       setToast("示範資料不會匯出；請先匯入或同步你的記錄");
       return;
     }
-    if (status.available && archive.source === "service") {
-      window.location.href = "/api/export/uigf";
+    if (syncing) {
+      setToast("同步完成後再匯出，避免漏掉剛取得的記錄");
+      return;
+    }
+    if (!archive.records.length) {
+      setToast("目前沒有可匯出的抽卡記錄");
+      return;
+    }
+
+    if (target === "all" && status.available && archive.source === "service") {
+      window.location.assign("/api/export/uigf");
+      return;
+    }
+
+    let scopedArchive = archive;
+    let scopeLabel = "完整檔案";
+    let filenameScope = "";
+    if (target === "game") {
+      if (gameFilter === "all") {
+        setToast("請先選擇一款遊戲，再匯出目前遊戲");
+        return;
+      }
+      scopedArchive = scopeArchiveForUigf(archive, { kind: "game", game: gameFilter });
+      scopeLabel = `${GAME_META[gameFilter].name}（所有帳號）`;
+      filenameScope = `-${GAME_META[gameFilter].name}`;
+    } else if (target === "account") {
+      if (!selectedAccount) {
+        setToast("請先從帳號下拉選單選擇一個帳號");
+        return;
+      }
+      scopedArchive = scopeArchiveForUigf(archive, {
+        kind: "account",
+        account: getAccountKey(selectedAccount),
+      });
+      scopeLabel = `${GAME_META[selectedAccount.game].name} UID ${maskUid(selectedAccount.uid)}`;
+      filenameScope = `-${GAME_META[selectedAccount.game].name}-${privateAccountFileLabel(selectedAccount.uid)}`;
+    }
+
+    if (!scopedArchive.records.length) {
+      setToast("目前範圍沒有可匯出的抽卡記錄");
       return;
     }
     downloadText(
-      `星塵檔案-UIGF-v4.2-${new Date().toISOString().slice(0, 10)}.json`,
-      JSON.stringify(toUigf(archive), null, 2),
+      `星塵檔案-UIGF-v4.2${filenameScope}-${new Date().toISOString().slice(0, 10)}.json`,
+      JSON.stringify(toUigf(scopedArchive), null, 2),
       "application/json;charset=utf-8",
     );
+    setToast(`已匯出 ${scopeLabel} 的 UIGF`);
   };
 
   const exportCsv = () => {
@@ -393,7 +458,7 @@ export default function GachaArchive() {
       return;
     }
     if (status.available && archive.source === "service") {
-      window.location.href = "/api/export/csv";
+      window.location.assign("/api/export/csv");
       return;
     }
     downloadText(
@@ -414,7 +479,7 @@ export default function GachaArchive() {
   };
 
   const downloadDiagnostics = () => {
-    window.location.href = "/api/diagnostics/download";
+    window.location.assign("/api/diagnostics/download");
   };
 
   return (
@@ -432,14 +497,57 @@ export default function GachaArchive() {
             <i aria-hidden="true" />
             {status.available ? "本機服務已連線" : "僅瀏覽器模式"}
           </span>
-          <button className="button button--ghost" onClick={() => fileInputRef.current?.click()}>
+          <button
+            className="button button--ghost import-button"
+            onClick={() => fileInputRef.current?.click()}
+          >
             匯入 UIGF
           </button>
           <details className="export-menu">
             <summary className="button button--ghost">匯出</summary>
             <div className="export-menu__panel">
-              <button onClick={exportUigf}>UIGF v4.2</button>
-              <button onClick={exportCsv}>CSV 試算表</button>
+              <span className="export-menu__heading">UIGF v4.2</span>
+              <button
+                className="export-menu__item"
+                disabled={exportUnavailable}
+                onClick={() => exportUigf("all")}
+              >
+                <strong>完整檔案</strong>
+                <small>全部遊戲 · 全部帳號 · {formatCompact(archive.records.length)} 筆</small>
+              </button>
+              <button
+                className="export-menu__item"
+                disabled={gameExportUnavailable}
+                onClick={() => exportUigf("game")}
+              >
+                <strong>目前遊戲</strong>
+                <small>
+                  {gameFilter === "all"
+                    ? "請先選擇一款遊戲"
+                    : `${GAME_META[gameFilter].name} · 所有帳號 · ${formatCompact(gameExportRecords.length)} 筆`}
+                </small>
+              </button>
+              <button
+                className="export-menu__item"
+                disabled={accountExportUnavailable}
+                onClick={() => exportUigf("account")}
+              >
+                <strong>目前帳號</strong>
+                <small>
+                  {selectedAccount
+                    ? `${GAME_META[selectedAccount.game].name} · UID ${maskUid(selectedAccount.uid)} · ${formatCompact(accountExportRecords.length)} 筆`
+                    : "請先選擇一個帳號"}
+                </small>
+              </button>
+              <span className="export-menu__heading export-menu__heading--divider">其他格式</span>
+              <button
+                className="export-menu__item"
+                disabled={exportUnavailable}
+                onClick={exportCsv}
+              >
+                <strong>CSV 完整檔案</strong>
+                <small>全部遊戲 · 全部帳號</small>
+              </button>
             </div>
           </details>
           <button className="button button--primary" onClick={() => setSyncOpen(true)}>
