@@ -21,8 +21,11 @@ try {
   assert.equal(status.response.status, 200);
   assert.equal(status.json.ok, true);
   assert.equal(status.json.service, "StarDustArchive");
+  assert.equal(status.json.serviceVersion, "1.0.2");
   assert.equal(status.json.bind, "127.0.0.1:27183");
   assert.equal(status.json.staticReady, true);
+  assert.equal(status.json.diagnostics.enabled, true);
+  assert.equal(status.json.diagnostics.writeHealthy, true);
 
   const page = await fetch(`${baseUrl}/`);
   const html = await page.text();
@@ -81,7 +84,16 @@ try {
   assert.equal(rejected.response.status, 400);
   assert.doesNotMatch(rejected.text, new RegExp(secret));
 
-  console.log("service smoke: status, static UI, import dedupe, exports, and URL rejection passed");
+  const diagnosticsResponse = await fetch(`${baseUrl}/api/diagnostics/download`, {
+    headers: originHeaders,
+  });
+  const diagnostics = await diagnosticsResponse.text();
+  assert.equal(diagnosticsResponse.status, 200);
+  assert.match(diagnosticsResponse.headers.get("content-type") ?? "", /application\/x-ndjson/);
+  assert.doesNotMatch(diagnostics, new RegExp(secret));
+  for (const line of diagnostics.split(/\r?\n/).filter(Boolean)) JSON.parse(line);
+
+  console.log("service smoke: status, diagnostics, static UI, import dedupe, exports, and URL rejection passed");
 } finally {
   try {
     await fetch(`${baseUrl}/api/shutdown`, { method: "POST", headers: originHeaders });

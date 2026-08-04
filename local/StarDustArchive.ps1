@@ -9,7 +9,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = "Stop"
 
 $script:ServiceName = "StarDustArchive"
-$script:ServiceVersion = "1.0.1"
+$script:ServiceVersion = "1.0.2"
 $script:UigfVersion = "v4.2"
 $script:BindAddress = "127.0.0.1"
 $script:Port = 27183
@@ -27,6 +27,167 @@ $script:ProjectRoot = [IO.Path]::GetFullPath((Join-Path $script:ScriptRoot "..")
 $script:StaticRoot = [IO.Path]::GetFullPath((Join-Path $script:ProjectRoot "release\app"))
 $script:DataRoot = [IO.Path]::GetFullPath((Join-Path $script:ScriptRoot "data"))
 $script:ArchivePath = [IO.Path]::GetFullPath((Join-Path $script:DataRoot "archive.json"))
+$script:LogRoot = [IO.Path]::GetFullPath((Join-Path $script:DataRoot "logs"))
+$script:LogPath = [IO.Path]::GetFullPath((Join-Path $script:LogRoot "service.jsonl"))
+$script:MaxLogBytes = 2MB
+$script:MaxLogFiles = 5
+$script:LogHealthy = $true
+$script:LogWarningShown = $false
+$script:LastLogEventAt = $null
+$script:LastSyncAt = $null
+$script:LastErrorCode = ""
+$script:LastDiagnosticId = ""
+$script:SessionId = [Guid]::NewGuid().ToString("N").Substring(0, 12)
+
+function New-DiagnosticId {
+    return [Guid]::NewGuid().ToString("N").Substring(0, 12)
+}
+
+function ConvertTo-SafeLogText {
+    param(
+        $Value,
+        [int]$MaximumLength = 768
+    )
+
+    if ($null -eq $Value) { return "" }
+    $text = [string]$Value
+    # Never keep a captured URL or query in diagnostics. This also covers
+    # authkey%3D and escaped query variants because the complete URL is removed.
+    $text = [regex]::Replace($text, '(?i)https?://[^\s"''<>]+', '<url-redacted>')
+    $text = [regex]::Replace(
+        $text,
+        '(?i)\b(authkey|authorization|cookie|ltoken|stoken|token|secret)\b["'']?\s*(?:=|:|%3d|\\u003d)\s*(?:"[^"]*"|''[^'']*''|[^\s,;]+)',
+        '$1=<redacted>'
+    )
+
+    foreach ($replacement in @(
+        @($script:ProjectRoot, '<APP_ROOT>'),
+        @([Environment]::GetEnvironmentVariable("USERPROFILE", "Process"), '<USERPROFILE>')
+    )) {
+        $source = [string]$replacement[0]
+        if (-not [string]::IsNullOrWhiteSpace($source)) {
+            $text = [regex]::Replace($text, [regex]::Escape($source), [string]$replacement[1], [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        }
+    }
+
+    $text = [regex]::Replace($text, '[\x00-\x1F]+', ' ').Trim()
+    if ($text.Length -gt $MaximumLength) {
+        $text = $text.Substring(0, $MaximumLength) + "…"
+    }
+    return $text
+}
+
+function ConvertTo-SafeLogDetails {
+    param([System.Collections.IDictionary]$Details)
+
+    $safe = [ordered]@{}
+    if ($null -eq $Details) { return $safe }
+    foreach ($keyValue in $Details.Keys) {
+        $key = [string]$keyValue
+        if ($key -match '(?i)(url|uri|query|body|header|auth|cookie|token|secret|uid)') {
+            $safe[$key] = "<blocked>"
+            continue
+        }
+        $value = $Details[$keyValue]
+        if (($value -is [bool]) -or ($value -is [byte]) -or ($value -is [int16]) -or
+            ($value -is [int32]) -or ($value -is [int64]) -or ($value -is [single]) -or
+            ($value -is [double]) -or ($value -is [decimal])) {
+            $safe[$key] = $value
+        } else {
+            $safe[$key] = ConvertTo-SafeLogText -Value $value
+        }
+    }
+    return $safe
+}
+
+function Test-SafeLogPath {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    try {
+        $fullPath = [IO.Path]::GetFullPath($Path)
+        $parent = [IO.Path]::GetFullPath((Split-Path -Parent $fullPath))
+        return [string]::Equals($parent.TrimEnd('\', '/'), $script:LogRoot.TrimEnd('\', '/'), [StringComparison]::OrdinalIgnoreCase)
+    } catch {
+        return $false
+    }
+}
+
+function Rotate-RunLogIfNeeded {
+    if (-not (Test-Path -LiteralPath $script:LogPath -PathType Leaf)) { return }
+    if ((Get-Item -LiteralPath $script:LogPath).Length -lt $script:MaxLogBytes) { return }
+
+    for ($index = $script:MaxLogFiles - 1; $index -ge 1; $index--) {
+        $source = if ($index -eq 1) { $script:LogPath } else { "$($script:LogPath).$($index - 1)" }
+        $target = "$($script:LogPath).$index"
+        if ((-not (Test-SafeLogPath -Path $source)) -or (-not (Test-SafeLogPath -Path $target))) {
+            throw "Unsafe diagnostic log rotation path."
+        }
+        if (Test-Path -LiteralPath $target -PathType Leaf) {
+            Remove-Item -LiteralPath $target -Force
+        }
+        if (Test-Path -LiteralPath $source -PathType Leaf) {
+            Move-Item -LiteralPath $source -Destination $target
+        }
+    }
+}
+
+function Write-RunLog {
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet("Debug", "Info", "Warning", "Error")][string]$Level,
+        [Parameter(Mandatory = $true)][string]$Event,
+        [string]$DiagnosticId = "",
+        [string]$Game = "",
+        [string]$Code = "",
+        [string]$Message = "",
+        [System.Collections.IDictionary]$Details
+    )
+
+    if (-not $script:LogHealthy) { return }
+    try {
+        if (-not (Test-Path -LiteralPath $script:LogRoot -PathType Container)) {
+            New-Item -ItemType Directory -Path $script:LogRoot -Force | Out-Null
+        }
+        Rotate-RunLogIfNeeded
+        $now = [DateTime]::UtcNow
+        $entry = [ordered]@{
+            ts = $now.ToString("o")
+            level = $Level
+            event = ConvertTo-SafeLogText -Value $Event -MaximumLength 96
+            sessionId = $script:SessionId
+        }
+        if (-not [string]::IsNullOrWhiteSpace($DiagnosticId)) { $entry["diagnosticId"] = ConvertTo-SafeLogText -Value $DiagnosticId -MaximumLength 32 }
+        if (-not [string]::IsNullOrWhiteSpace($Game)) { $entry["game"] = ConvertTo-SafeLogText -Value $Game -MaximumLength 16 }
+        if (-not [string]::IsNullOrWhiteSpace($Code)) { $entry["code"] = ConvertTo-SafeLogText -Value $Code -MaximumLength 96 }
+        if (-not [string]::IsNullOrWhiteSpace($Message)) { $entry["message"] = ConvertTo-SafeLogText -Value $Message }
+        $safeDetails = ConvertTo-SafeLogDetails -Details $Details
+        foreach ($detailKey in $safeDetails.Keys) { $entry[[string]$detailKey] = $safeDetails[$detailKey] }
+        $line = ([pscustomobject]$entry | ConvertTo-Json -Compress -Depth 4) + "`r`n"
+        if ($line.Length -gt 16384) { throw "Diagnostic event exceeded the safe line limit." }
+        [IO.File]::AppendAllText($script:LogPath, $line, $script:Utf8NoBom)
+        $script:LastLogEventAt = $now
+    } catch {
+        $script:LogHealthy = $false
+        if (-not $script:LogWarningShown) {
+            $script:LogWarningShown = $true
+            Write-Warning "診斷日誌無法寫入；服務會繼續運作。"
+        }
+    }
+}
+
+function Get-DiagnosticLogBytes {
+    $builder = New-Object Text.StringBuilder
+    for ($index = $script:MaxLogFiles - 1; $index -ge 0; $index--) {
+        $path = if ($index -eq 0) { $script:LogPath } else { "$($script:LogPath).$index" }
+        if ((Test-SafeLogPath -Path $path) -and (Test-Path -LiteralPath $path -PathType Leaf)) {
+            try {
+                [void]$builder.Append([IO.File]::ReadAllText($path, $script:Utf8NoBom))
+            } catch {
+                # A concurrently rotating file can disappear between checks.
+            }
+        }
+    }
+    return ,([byte[]]$script:Utf8NoBom.GetBytes($builder.ToString()))
+}
 
 function Get-UnixTimestamp {
     return [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
@@ -624,6 +785,7 @@ function Read-TcpHttpContext {
         Client = $Client
         Stream = $Stream
         ResponseSent = $false
+        DiagnosticId = New-DiagnosticId
         Request = [pscustomobject][ordered]@{
             HttpMethod = $method
             Url = $requestUri
@@ -720,6 +882,16 @@ function Write-ResponseBytes {
         $headers["Content-Disposition"] = "attachment; filename=`"$FileName`""
     }
 
+    $requestUrl = Get-ObjectValue -Object $Context.Request -Name "Url" -Default $null
+    $requestPath = if ($null -ne $requestUrl) { [string]$requestUrl.AbsolutePath } else { "" }
+    if ($requestPath.StartsWith("/api/", [StringComparison]::OrdinalIgnoreCase)) {
+        Write-RunLog -Level Info -Event "http.api.completed" -DiagnosticId ([string]$Context.DiagnosticId) -Details ([ordered]@{
+            method = [string]$Context.Request.HttpMethod
+            route = $requestPath
+            status = $Status
+        })
+    }
+
     try {
         Write-HttpResponseHead -Context $Context -Status $Status -ContentType $ContentType -ContentLength $Bytes.Length -ExtraHeaders $headers
         if (($Context.Request.HttpMethod -ne "HEAD") -and ($Bytes.Length -gt 0)) {
@@ -749,8 +921,19 @@ function Write-ErrorResponse {
         [Parameter(Mandatory = $true)]$Info
     )
 
+    $diagnosticId = [string](Get-ObjectValue -Object $Context -Name "DiagnosticId" -Default "")
+    $requestUrl = Get-ObjectValue -Object $Context.Request -Name "Url" -Default $null
+    $requestPath = if ($null -ne $requestUrl) { [string]$requestUrl.AbsolutePath } else { "unknown" }
+    $script:LastErrorCode = [string]$Info.Code
+    $script:LastDiagnosticId = $diagnosticId
+    Write-RunLog -Level Warning -Event "http.api.failed" -DiagnosticId $diagnosticId -Code ([string]$Info.Code) -Message ([string]$Info.Message) -Details ([ordered]@{
+        method = [string]$Context.Request.HttpMethod
+        route = $requestPath
+        status = [int]$Info.Status
+    })
     $payload = [pscustomobject][ordered]@{
         ok = $false
+        diagnosticId = $diagnosticId
         error = [pscustomobject][ordered]@{
             code = [string]$Info.Code
             message = [string]$Info.Message
@@ -998,19 +1181,25 @@ function Get-TrustedGachaPageGame {
 
     $hostName = $Uri.DnsSafeHost.TrimEnd('.').ToLowerInvariant()
     $path = $Uri.AbsolutePath.TrimEnd('/')
-    $trustedHost = $hostName -in @(
-        "gs.hoyoverse.com",
-        "webstatic-sea.hoyoverse.com",
-        "webstatic.mihoyo.com"
+    $knownPages = @(
+        [pscustomobject]@{ Game = "hk4e"; Host = "gs.hoyoverse.com"; Prefix = "/genshin/event/e20190909gacha" },
+        [pscustomobject]@{ Game = "hk4e"; Host = "webstatic.mihoyo.com"; Prefix = "/hk4e/event/e20190909gacha" },
+        [pscustomobject]@{ Game = "hkrpg"; Host = "gs.hoyoverse.com"; Prefix = "/hkrpg/event/e20211215gacha" },
+        [pscustomobject]@{ Game = "hkrpg"; Host = "webstatic-sea.hoyoverse.com"; Prefix = "/hkrpg/event/e20211215gacha" },
+        [pscustomobject]@{ Game = "hkrpg"; Host = "webstatic.mihoyo.com"; Prefix = "/hkrpg/event/e20211215gacha" },
+        [pscustomobject]@{ Game = "nap"; Host = "gs.hoyoverse.com"; Prefix = "/nap/event/e20230424gacha" },
+        [pscustomobject]@{ Game = "nap"; Host = "webstatic.mihoyo.com"; Prefix = "/nap/event/e20230424gacha" }
     )
-    $knownPrefix = "/hkrpg/event/e20211215gacha"
-    if ($trustedHost -and
-        $path.StartsWith($knownPrefix, [StringComparison]::OrdinalIgnoreCase)) {
-        $suffix = $path.Substring($knownPrefix.Length)
+    foreach ($knownPage in $knownPages) {
+        if ((-not [string]::Equals($hostName, $knownPage.Host, [StringComparison]::OrdinalIgnoreCase)) -or
+            (-not $path.StartsWith($knownPage.Prefix, [StringComparison]::OrdinalIgnoreCase))) {
+            continue
+        }
+        $suffix = $path.Substring($knownPage.Prefix.Length)
         if (($suffix.Length -le 160) -and
             ($suffix -match '^[-a-z0-9._/]*$') -and
             (-not $suffix.Contains(".."))) {
-            return "hkrpg"
+            return [string]$knownPage.Game
         }
     }
     return ""
@@ -1019,16 +1208,28 @@ function Get-TrustedGachaPageGame {
 function ConvertTo-OfficialGachaApiUri {
     param(
         [Parameter(Mandatory = $true)][Uri]$SourceUri,
-        [Parameter(Mandatory = $true)][ValidateSet("hkrpg")][string]$Game
+        [Parameter(Mandatory = $true)][ValidateSet("hk4e", "hkrpg", "nap")][string]$Game
     )
 
     $sourceHost = $SourceUri.DnsSafeHost.TrimEnd('.').ToLowerInvariant()
-    $hostName = if ($sourceHost.EndsWith(".mihoyo.com", [StringComparison]::OrdinalIgnoreCase)) {
-        "public-operation-hkrpg.mihoyo.com"
-    } else {
-        "public-operation-hkrpg-sg.hoyoverse.com"
+    $isMainland = $sourceHost.EndsWith(".mihoyo.com", [StringComparison]::OrdinalIgnoreCase)
+    $hostName = ""
+    $path = ""
+    switch ($Game) {
+        "hk4e" {
+            $hostName = if ($isMainland) { "public-operation-hk4e.mihoyo.com" } else { "public-operation-hk4e-sg.hoyoverse.com" }
+            $path = "/gacha_info/api/getGachaLog"
+        }
+        "hkrpg" {
+            $hostName = if ($isMainland) { "public-operation-hkrpg.mihoyo.com" } else { "public-operation-hkrpg-sg.hoyoverse.com" }
+            $path = "/common/hkrpg_gacha_record/api/getGachaLog"
+        }
+        "nap" {
+            $hostName = if ($isMainland) { "public-operation-nap.mihoyo.com" } else { "public-operation-nap-sg.hoyoverse.com" }
+            $path = "/common/gacha_record/api/getGachaLog"
+        }
     }
-    $builder = New-Object UriBuilder -ArgumentList "https", $hostName, 443, "/common/hkrpg_gacha_record/api/getGachaLog"
+    $builder = New-Object UriBuilder -ArgumentList "https", $hostName, 443, $path
     $builder.Query = $SourceUri.Query.TrimStart('?')
     $builder.Fragment = ""
     return $builder.Uri
@@ -1312,18 +1513,24 @@ function Get-StandardGameMetadata {
             return [pscustomobject][ordered]@{
                 Folders = @("Genshin Impact", "原神")
                 DataLeaves = @("GenshinImpact_Data", "YuanShen_Data")
+                GameIds = @("hk4e_global", "hk4e_cn")
+                Executables = @("GenshinImpact", "YuanShen")
             }
         }
         "hkrpg" {
             return [pscustomobject][ordered]@{
-                Folders = @("Star Rail", "崩坏：星穹铁道", "崩壞：星穹鐵道")
+                Folders = @("Star Rail", "Honkai Star Rail", "崩坏：星穹铁道", "崩壞：星穹鐵道")
                 DataLeaves = @("StarRail_Data")
+                GameIds = @("hkrpg_global", "hkrpg_cn")
+                Executables = @("StarRail")
             }
         }
         "nap" {
             return [pscustomobject][ordered]@{
-                Folders = @("ZenlessZoneZero", "绝区零", "絕區零")
+                Folders = @("ZenlessZoneZero", "Zenless Zone Zero", "绝区零", "絕區零")
                 DataLeaves = @("ZenlessZoneZero_Data")
+                GameIds = @("nap_global", "nap_cn")
+                Executables = @("ZenlessZoneZero")
             }
         }
     }
@@ -1373,27 +1580,136 @@ function Get-UserProfileRoot {
     return ""
 }
 
+function Get-LocalLowRoots {
+    $results = New-Object System.Collections.ArrayList
+    $seen = @{}
+    $profile = Get-UserProfileRoot
+    $candidates = New-Object System.Collections.ArrayList
+    if (-not [string]::IsNullOrWhiteSpace($profile)) {
+        [void]$candidates.Add((Join-Path $profile "AppData\LocalLow"))
+    }
+    $localAppData = [Environment]::GetEnvironmentVariable("LOCALAPPDATA", "Process")
+    if (-not [string]::IsNullOrWhiteSpace($localAppData)) {
+        try { [void]$candidates.Add([IO.Path]::GetFullPath((Join-Path $localAppData "..\LocalLow"))) } catch { }
+    }
+    foreach ($candidate in $candidates) {
+        try { $fullPath = [IO.Path]::GetFullPath([string]$candidate) } catch { continue }
+        if ((Test-Path -LiteralPath $fullPath -PathType Container) -and (-not $seen.ContainsKey($fullPath))) {
+            $seen[$fullPath] = $true
+            [void]$results.Add($fullPath)
+        }
+    }
+    return @($results.ToArray())
+}
+
 function Get-StandardGameLogs {
     param([Parameter(Mandatory = $true)][ValidateSet("hk4e", "hkrpg", "nap")][string]$Game)
 
     $metadata = Get-StandardGameMetadata -Game $Game
-    $profile = Get-UserProfileRoot
-    if ([string]::IsNullOrWhiteSpace($profile)) {
-        return @()
-    }
-    $localLow = Join-Path $profile "AppData\LocalLow"
     $paths = New-Object System.Collections.ArrayList
-    foreach ($vendor in @("miHoYo", "HoYoverse", "Cognosphere")) {
-        foreach ($folder in $metadata.Folders) {
-            foreach ($fileName in @("output_log.txt", "Player.log", "Player-prev.log")) {
-                $path = Join-Path (Join-Path (Join-Path $localLow $vendor) $folder) $fileName
-                if (Test-Path -LiteralPath $path -PathType Leaf) {
-                    [void]$paths.Add((Get-Item -LiteralPath $path))
+    $seen = @{}
+    foreach ($localLow in @(Get-LocalLowRoots)) {
+        foreach ($vendor in @("miHoYo", "HoYoverse", "Cognosphere")) {
+            foreach ($folder in $metadata.Folders) {
+                foreach ($fileName in @("output_log.txt", "Player.log", "Player-prev.log")) {
+                    $path = Join-Path (Join-Path (Join-Path $localLow $vendor) $folder) $fileName
+                    if ((Test-Path -LiteralPath $path -PathType Leaf) -and (-not $seen.ContainsKey($path))) {
+                        $seen[$path] = $true
+                        [void]$paths.Add((Get-Item -LiteralPath $path))
+                    }
                 }
             }
         }
     }
-    return @($paths.ToArray() | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 12)
+    return @($paths.ToArray() | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 36)
+}
+
+function Resolve-GameRootToDataPaths {
+    param(
+        [Parameter(Mandatory = $true)][string]$Root,
+        [Parameter(Mandatory = $true)][ValidateSet("hk4e", "hkrpg", "nap")][string]$Game
+    )
+
+    $metadata = Get-StandardGameMetadata -Game $Game
+    $results = New-Object System.Collections.ArrayList
+    if ([string]::IsNullOrWhiteSpace($Root)) { return @() }
+    try { $fullRoot = [IO.Path]::GetFullPath($Root.Trim().Trim('"')) } catch { return @() }
+    if (-not (Test-Path -LiteralPath $fullRoot -PathType Container)) { return @() }
+    $leaf = [IO.Path]::GetFileName($fullRoot.TrimEnd('\', '/'))
+    foreach ($allowedLeaf in $metadata.DataLeaves) {
+        if ([string]::Equals($leaf, $allowedLeaf, [StringComparison]::OrdinalIgnoreCase)) {
+            [void]$results.Add($fullRoot)
+            return @($results.ToArray())
+        }
+        $candidate = Join-Path $fullRoot $allowedLeaf
+        if (Test-Path -LiteralPath $candidate -PathType Container) {
+            [void]$results.Add([IO.Path]::GetFullPath($candidate))
+        }
+    }
+    return @($results.ToArray())
+}
+
+function Get-HypRegisteredDataPaths {
+    param([Parameter(Mandatory = $true)][ValidateSet("hk4e", "hkrpg", "nap")][string]$Game)
+
+    $metadata = Get-StandardGameMetadata -Game $Game
+    $results = New-Object System.Collections.ArrayList
+    $seen = @{}
+    foreach ($view in @([Microsoft.Win32.RegistryView]::Registry64, [Microsoft.Win32.RegistryView]::Registry32)) {
+        $baseKey = $null
+        try {
+            $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::CurrentUser, $view)
+            foreach ($vendor in @("Cognosphere", "miHoYo")) {
+                foreach ($gameId in $metadata.GameIds) {
+                    $subKey = $null
+                    try {
+                        $subKey = $baseKey.OpenSubKey("Software\$vendor\HYP\1_0\$gameId", $false)
+                        if ($null -eq $subKey) { continue }
+                        $root = [string]$subKey.GetValue("GameInstallPath", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                        foreach ($dataPath in @(Resolve-GameRootToDataPaths -Root $root -Game $Game)) {
+                            if (-not $seen.ContainsKey($dataPath)) {
+                                $seen[$dataPath] = $true
+                                [void]$results.Add($dataPath)
+                            }
+                        }
+                    } catch {
+                        continue
+                    } finally {
+                        if ($null -ne $subKey) { $subKey.Dispose() }
+                    }
+                }
+            }
+        } catch {
+            continue
+        } finally {
+            if ($null -ne $baseKey) { $baseKey.Dispose() }
+        }
+    }
+    return @($results.ToArray())
+}
+
+function Get-RunningGameDataPaths {
+    param([Parameter(Mandatory = $true)][ValidateSet("hk4e", "hkrpg", "nap")][string]$Game)
+
+    $metadata = Get-StandardGameMetadata -Game $Game
+    $results = New-Object System.Collections.ArrayList
+    $seen = @{}
+    foreach ($executableName in $metadata.Executables) {
+        foreach ($process in @(Get-Process -Name $executableName -ErrorAction SilentlyContinue)) {
+            try {
+                $root = Split-Path -Parent $process.MainModule.FileName
+                foreach ($dataPath in @(Resolve-GameRootToDataPaths -Root $root -Game $Game)) {
+                    if (-not $seen.ContainsKey($dataPath)) {
+                        $seen[$dataPath] = $true
+                        [void]$results.Add($dataPath)
+                    }
+                }
+            } catch {
+                continue
+            }
+        }
+    }
+    return @($results.ToArray())
 }
 
 function Get-DefaultInstallDataPaths {
@@ -1405,6 +1721,7 @@ function Get-DefaultInstallDataPaths {
             $relativePaths = @(
                 "Genshin Impact game\GenshinImpact_Data",
                 "Genshin Impact\GenshinImpact_Data",
+                "Genshin Impact\Genshin Impact game\GenshinImpact_Data",
                 "YuanShen Game\YuanShen_Data"
             )
         }
@@ -1412,31 +1729,56 @@ function Get-DefaultInstallDataPaths {
             $relativePaths = @(
                 "Star Rail Games\StarRail_Data",
                 "Honkai Star Rail game\StarRail_Data",
-                "Star Rail\StarRail_Data"
+                "Star Rail\StarRail_Data",
+                "Star Rail\Games\StarRail_Data"
             )
         }
         "nap" {
             $relativePaths = @(
                 "ZenlessZoneZero Game\ZenlessZoneZero_Data",
                 "Zenless Zone Zero Game\ZenlessZoneZero_Data",
-                "ZenlessZoneZero\ZenlessZoneZero_Data"
+                "ZenlessZoneZero\ZenlessZoneZero_Data",
+                "Zenless Zone Zero\ZenlessZoneZero Game\ZenlessZoneZero_Data"
             )
         }
     }
 
-    $programRoots = New-Object System.Collections.ArrayList
+    $searchRoots = New-Object System.Collections.ArrayList
     foreach ($environmentName in @("ProgramFiles", "ProgramFiles(x86)")) {
         $programFiles = [Environment]::GetEnvironmentVariable($environmentName)
         if (-not [string]::IsNullOrWhiteSpace($programFiles)) {
-            [void]$programRoots.Add((Join-Path $programFiles "HoYoPlay\games"))
+            [void]$searchRoots.Add((Join-Path $programFiles "HoYoPlay\games"))
+            [void]$searchRoots.Add($programFiles)
         }
+    }
+    foreach ($drive in @(Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue)) {
+        if ([string]::IsNullOrWhiteSpace($drive.Root)) { continue }
+        [void]$searchRoots.Add((Join-Path $drive.Root "HoYoPlay\games"))
+        [void]$searchRoots.Add((Join-Path $drive.Root "Games\HoYoPlay\games"))
     }
 
     $results = New-Object System.Collections.ArrayList
     $seen = @{}
-    foreach ($root in $programRoots) {
+    foreach ($dataPath in @((Get-RunningGameDataPaths -Game $Game) + (Get-HypRegisteredDataPaths -Game $Game))) {
+        if (-not $seen.ContainsKey($dataPath)) {
+            $seen[$dataPath] = $true
+            [void]$results.Add($dataPath)
+        }
+    }
+    $overrideRoots = [Environment]::GetEnvironmentVariable("STARDUST_GAME_ROOTS", "Process")
+    if (-not [string]::IsNullOrWhiteSpace($overrideRoots)) {
+        foreach ($overrideRoot in $overrideRoots.Split(';')) {
+            foreach ($dataPath in @(Resolve-GameRootToDataPaths -Root $overrideRoot -Game $Game)) {
+                if (-not $seen.ContainsKey($dataPath)) {
+                    $seen[$dataPath] = $true
+                    [void]$results.Add($dataPath)
+                }
+            }
+        }
+    }
+    foreach ($root in $searchRoots) {
         foreach ($relativePath in $relativePaths) {
-            $candidate = [IO.Path]::GetFullPath((Join-Path $root $relativePath))
+            try { $candidate = [IO.Path]::GetFullPath((Join-Path $root $relativePath)) } catch { continue }
             if ((Test-Path -LiteralPath $candidate -PathType Container) -and (-not $seen.ContainsKey($candidate))) {
                 $seen[$candidate] = $true
                 [void]$results.Add($candidate)
@@ -1476,6 +1818,39 @@ function Read-BoundedFileTailText {
     }
 }
 
+function Read-BoundedFileSampleText {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [int]$MaximumBytes = 8MB
+    )
+
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    try {
+        if ($stream.Length -le $MaximumBytes) {
+            $buffer = New-Object byte[] ([int]$stream.Length)
+            $read = $stream.Read($buffer, 0, $buffer.Length)
+            if ($read -lt $buffer.Length) {
+                $actual = New-Object byte[] $read
+                [Array]::Copy($buffer, $actual, $read)
+                $buffer = $actual
+            }
+            return [Text.Encoding]::UTF8.GetString($buffer)
+        }
+
+        $half = [int][Math]::Floor($MaximumBytes / 2)
+        $head = New-Object byte[] $half
+        $headRead = $stream.Read($head, 0, $head.Length)
+        [void]$stream.Seek(-1 * $half, [IO.SeekOrigin]::End)
+        $tail = New-Object byte[] $half
+        $tailRead = $stream.Read($tail, 0, $tail.Length)
+        $headText = [Text.Encoding]::UTF8.GetString($head, 0, $headRead)
+        $tailText = [Text.Encoding]::UTF8.GetString($tail, 0, $tailRead)
+        return "$headText`n$tailText"
+    } finally {
+        $stream.Dispose()
+    }
+}
+
 function Get-ValidatedDataPathsFromLog {
     param(
         [Parameter(Mandatory = $true)][string]$Text,
@@ -1487,7 +1862,7 @@ function Get-ValidatedDataPathsFromLog {
     $seen = @{}
     $pattern = '(?i)(?<path>[a-z]:[\\/][^''"\r\n<>]{1,260}?_Data)(?=[\\/])'
     $matches = [regex]::Matches($Text, $pattern)
-    foreach ($match in @($matches | Select-Object -First 8)) {
+    foreach ($match in @($matches | Select-Object -First 32)) {
         $candidate = $match.Groups["path"].Value.Replace('/', [IO.Path]::DirectorySeparatorChar)
         try {
             $fullPath = [IO.Path]::GetFullPath($candidate)
@@ -1516,18 +1891,24 @@ function Get-BoundedCacheCandidates {
     $priorityFiles = New-Object System.Collections.ArrayList
     $recentFiles = New-Object System.Collections.ArrayList
     $seen = @{}
-    foreach ($dataPath in @($DataPaths | Select-Object -First 4)) {
+    foreach ($dataPath in @($DataPaths | Select-Object -First 12)) {
         $webCaches = Join-Path $dataPath "webCaches"
         if (-not (Test-Path -LiteralPath $webCaches -PathType Container)) {
             continue
         }
 
         $versionRoots = New-Object System.Collections.ArrayList
-        [void]$versionRoots.Add((Get-Item -LiteralPath $webCaches))
         foreach ($directory in @(Get-ChildItem -LiteralPath $webCaches -Directory -ErrorAction SilentlyContinue |
-            Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 4)) {
+            Sort-Object -Property @(
+                @{ Expression = {
+                    $version = New-Object Version 0, 0
+                    if ([Version]::TryParse($_.Name, [ref]$version)) { $version } else { New-Object Version 0, 0 }
+                }; Descending = $true },
+                @{ Expression = { $_.LastWriteTimeUtc }; Descending = $true }
+            ) | Select-Object -First 8)) {
             [void]$versionRoots.Add($directory)
         }
+        [void]$versionRoots.Add((Get-Item -LiteralPath $webCaches))
 
         foreach ($versionRoot in $versionRoots) {
             foreach ($relativeCache in @("Cache\Cache_Data", "cache\Cache_Data")) {
@@ -1558,8 +1939,8 @@ function Get-BoundedCacheCandidates {
             }
         }
     }
-    $priority = @($priorityFiles.ToArray() | Select-Object -First 32)
-    $recent = @($recentFiles.ToArray() | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 32)
+    $priority = @($priorityFiles.ToArray() | Select-Object -First 96)
+    $recent = @($recentFiles.ToArray() | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 96)
     return @($priority + $recent)
 }
 
@@ -1576,13 +1957,15 @@ function Find-ValidGachaUrlInText {
         ([TimeSpan]::FromSeconds(2))
     )
     try {
-        $matches = $regex.Matches($normalized)
+        $urlMatches = $regex.Matches($normalized)
     } catch {
         return $null
     }
 
-    for ($index = $matches.Count - 1; $index -ge 0; $index--) {
-        $candidate = $matches[$index].Value.TrimEnd('.', ',', ';', '}', ']', ')')
+    # Do not name this collection $matches: PowerShell's case-insensitive
+    # automatic $Matches variable is overwritten by every -match operation.
+    for ($index = $urlMatches.Count - 1; $index -ge 0; $index--) {
+        $candidate = $urlMatches[$index].Value.TrimEnd('.', ',', ';', '}', ']', ')')
         if ($candidate -notmatch '(?i)(?:getGachaLog|authkey(?:=|%3d))') {
             continue
         }
@@ -1596,25 +1979,39 @@ function Find-ValidGachaUrlInText {
 }
 
 function Find-CapturedGachaUrl {
-    param([Parameter(Mandatory = $true)][ValidateSet("hk4e", "hkrpg", "nap")][string]$Game)
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet("hk4e", "hkrpg", "nap")][string]$Game,
+        [string]$DiagnosticId = ""
+    )
 
     $logs = @(Get-StandardGameLogs -Game $Game)
     $dataPaths = New-Object System.Collections.ArrayList
     $seenDataPaths = @{}
-    $remainingBudget = 96MB
+    $remainingBudget = 192MB
+    Write-RunLog -Level Info -Event "sync.discovery.started" -DiagnosticId $DiagnosticId -Game $Game -Details ([ordered]@{
+        logsSeen = $logs.Count
+    })
 
     foreach ($log in $logs) {
         if ($remainingBudget -le 0) { break }
         $limit = [Math]::Min(8MB, $remainingBudget)
         try {
-            $text = Read-BoundedFileTailText -Path $log.FullName -MaximumBytes $limit
+            $text = Read-BoundedFileSampleText -Path $log.FullName -MaximumBytes $limit
         } catch {
+            Write-RunLog -Level Warning -Event "sync.discovery.log_read_failed" -DiagnosticId $DiagnosticId -Game $Game -Code $_.Exception.GetType().Name -Details ([ordered]@{
+                fileRole = $log.Name
+            })
             continue
         }
         $remainingBudget -= [Math]::Min([long]$log.Length, [long]$limit)
 
         $captured = Find-ValidGachaUrlInText -Text $text -Game $Game
         if ($null -ne $captured) {
+            Write-RunLog -Level Info -Event "sync.discovery.matched" -DiagnosticId $DiagnosticId -Game $Game -Details ([ordered]@{
+                sourceKind = "player_log"
+                fileRole = $log.Name
+                endpointClass = $captured.Uri.DnsSafeHost
+            })
             return $captured
         }
 
@@ -1633,7 +2030,19 @@ function Find-CapturedGachaUrl {
         }
     }
 
+    foreach ($dataPath in @($dataPaths.ToArray())) {
+        $parentLeaf = [IO.Path]::GetFileName((Split-Path -Parent $dataPath).TrimEnd('\', '/'))
+        $leaf = [IO.Path]::GetFileName($dataPath.TrimEnd('\', '/'))
+        Write-RunLog -Level Debug -Event "sync.discovery.data_path" -DiagnosticId $DiagnosticId -Game $Game -Details ([ordered]@{
+            location = "$parentLeaf\$leaf"
+        })
+    }
+
     $cacheFiles = @(Get-BoundedCacheCandidates -DataPaths @($dataPaths.ToArray()))
+    Write-RunLog -Level Info -Event "sync.discovery.cache_candidates" -DiagnosticId $DiagnosticId -Game $Game -Details ([ordered]@{
+        dataPathsSeen = $dataPaths.Count
+        cacheFilesSeen = $cacheFiles.Count
+    })
     foreach ($cacheFile in $cacheFiles) {
         if ($remainingBudget -le 0) { break }
         $perFileLimit = if ($cacheFile.Name -match '^data_[0-9]+$') { 32MB } else { 8MB }
@@ -1641,15 +2050,28 @@ function Find-CapturedGachaUrl {
         try {
             $text = Read-BoundedFileTailText -Path $cacheFile.FullName -MaximumBytes $limit
         } catch {
+            Write-RunLog -Level Warning -Event "sync.discovery.cache_read_failed" -DiagnosticId $DiagnosticId -Game $Game -Code $_.Exception.GetType().Name -Details ([ordered]@{
+                fileRole = $cacheFile.Name
+            })
             continue
         }
         $remainingBudget -= [Math]::Min([long]$cacheFile.Length, [long]$limit)
         $captured = Find-ValidGachaUrlInText -Text $text -Game $Game
         if ($null -ne $captured) {
+            Write-RunLog -Level Info -Event "sync.discovery.matched" -DiagnosticId $DiagnosticId -Game $Game -Details ([ordered]@{
+                sourceKind = "web_cache"
+                fileRole = $cacheFile.Name
+                endpointClass = $captured.Uri.DnsSafeHost
+            })
             return $captured
         }
     }
 
+    Write-RunLog -Level Warning -Event "sync.discovery.not_found" -DiagnosticId $DiagnosticId -Game $Game -Code "gacha_url_not_found" -Details ([ordered]@{
+        logsSeen = $logs.Count
+        dataPathsSeen = $dataPaths.Count
+        cacheFilesSeen = $cacheFiles.Count
+    })
     return $null
 }
 
@@ -1771,7 +2193,8 @@ function Sync-OneGame {
 function Invoke-ArchiveSync {
     param(
         [Parameter(Mandatory = $true)]$Body,
-        [Parameter(Mandatory = $true)]$BaseArchive
+        [Parameter(Mandatory = $true)]$BaseArchive,
+        [string]$DiagnosticId = ""
     )
 
     $requestedGame = [string](Get-ObjectValue -Object $Body -Name "game" -Default "")
@@ -1785,48 +2208,119 @@ function Invoke-ArchiveSync {
         Throw-PublicError -Status 400 -Code "invalid_gacha_url" -Message "url 必須是文字。"
     }
     $url = [string]$urlValue
+    $manualMode = -not [string]::IsNullOrWhiteSpace($url)
+    $allGameAutomaticMode = (-not $manualMode) -and [string]::IsNullOrWhiteSpace($requestedGame)
 
     $capturedItems = New-Object System.Collections.ArrayList
-    if (-not [string]::IsNullOrWhiteSpace($url)) {
+    $resultByGame = @{}
+    $games = @("hk4e", "hkrpg", "nap")
+    Write-RunLog -Level Info -Event "sync.started" -DiagnosticId $DiagnosticId -Details ([ordered]@{
+        mode = if ($manualMode) { "manual" } elseif ($allGameAutomaticMode) { "automatic_all" } else { "automatic_one" }
+        requestedGame = if ([string]::IsNullOrWhiteSpace($requestedGame)) { "all" } else { $requestedGame }
+    })
+    if ($manualMode) {
         [void]$capturedItems.Add((Resolve-CapturedGachaUrl -Url $url -RequestedGame $requestedGame))
     } else {
-        $games = @("hk4e", "hkrpg", "nap")
         if (-not [string]::IsNullOrWhiteSpace($requestedGame)) {
             $games = @($requestedGame)
         }
         foreach ($game in $games) {
             try {
-                $captured = Find-CapturedGachaUrl -Game $game
+                $captured = Find-CapturedGachaUrl -Game $game -DiagnosticId $DiagnosticId
             } catch {
-                # A missing/inaccessible installation must not prevent the
-                # other games from being discovered during automatic sync.
+                $scanError = Get-PublicErrorInfo -ErrorRecord $_
+                $resultByGame[$game] = [pscustomobject][ordered]@{
+                    game = $game
+                    status = "scan_failed"
+                    added = 0
+                    pages = 0
+                    error = [pscustomobject][ordered]@{
+                        code = [string]$scanError.Code
+                        message = [string]$scanError.Message
+                    }
+                }
+                Write-RunLog -Level Warning -Event "sync.discovery.failed" -DiagnosticId $DiagnosticId -Game $game -Code $scanError.Code -Message $scanError.Message
                 $captured = $null
             }
             if ($null -ne $captured) {
                 [void]$capturedItems.Add($captured)
+            } elseif (-not $resultByGame.ContainsKey($game)) {
+                $resultByGame[$game] = [pscustomobject][ordered]@{
+                    game = $game
+                    status = "not_found"
+                    added = 0
+                    pages = 0
+                }
             }
         }
         if ($capturedItems.Count -eq 0) {
+            Write-RunLog -Level Warning -Event "sync.failed" -DiagnosticId $DiagnosticId -Code "gacha_url_not_found" -Message "No usable captured URL was discovered."
             Throw-PublicError -Status 404 -Code "gacha_url_not_found" -Message "未在標準遊戲紀錄／快取位置找到可用網址；請在遊戲內開啟抽卡紀錄頁後立即重試，或手動貼上網址。"
         }
     }
 
     $working = $BaseArchive
-    $resultItems = New-Object System.Collections.ArrayList
+    $successfulSyncs = 0
+    $firstFailure = $null
     foreach ($captured in $capturedItems) {
-        $sync = Sync-OneGame -Captured $captured -BaseArchive $working
-        $merge = Merge-UigfArchives -Base $working -Incoming $sync.Archive
-        $working = $merge.Archive
-        [void]$resultItems.Add([pscustomobject][ordered]@{
-            game = [string]$sync.Game
-            added = [int]$merge.Added
-            pages = [int]$sync.Pages
-        })
+        $capturedGame = [string]$captured.Game
+        try {
+            $sync = Sync-OneGame -Captured $captured -BaseArchive $working
+            $merge = Merge-UigfArchives -Base $working -Incoming $sync.Archive
+            $working = $merge.Archive
+            $successfulSyncs++
+            $resultByGame[$capturedGame] = [pscustomobject][ordered]@{
+                game = [string]$sync.Game
+                status = "synced"
+                added = [int]$merge.Added
+                pages = [int]$sync.Pages
+            }
+            Write-RunLog -Level Info -Event "sync.game.completed" -DiagnosticId $DiagnosticId -Game $capturedGame -Details ([ordered]@{
+                added = [int]$merge.Added
+                pages = [int]$sync.Pages
+            })
+        } catch {
+            $syncError = Get-PublicErrorInfo -ErrorRecord $_
+            if ($null -eq $firstFailure) { $firstFailure = $syncError }
+            Write-RunLog -Level Warning -Event "sync.game.failed" -DiagnosticId $DiagnosticId -Game $capturedGame -Code $syncError.Code -Message $syncError.Message
+            if (-not $allGameAutomaticMode) {
+                throw
+            }
+            $resultByGame[$capturedGame] = [pscustomobject][ordered]@{
+                game = $capturedGame
+                status = "failed"
+                added = 0
+                pages = 0
+                error = [pscustomobject][ordered]@{
+                    code = [string]$syncError.Code
+                    message = [string]$syncError.Message
+                }
+            }
+        }
     }
+
+    if (($successfulSyncs -eq 0) -and ($null -ne $firstFailure)) {
+        Throw-PublicError -Status ([int]$firstFailure.Status) -Code ([string]$firstFailure.Code) -Message ([string]$firstFailure.Message)
+    }
+
+    $resultItems = New-Object System.Collections.ArrayList
+    $resultOrder = if ($manualMode) { @($capturedItems | ForEach-Object { [string]$_.Game }) } else { $games }
+    foreach ($game in $resultOrder) {
+        if ($resultByGame.ContainsKey($game)) {
+            [void]$resultItems.Add($resultByGame[$game])
+        }
+    }
+
+    $script:LastSyncAt = [DateTime]::UtcNow
+    Write-RunLog -Level Info -Event "sync.completed" -DiagnosticId $DiagnosticId -Details ([ordered]@{
+        gamesSucceeded = $successfulSyncs
+        gamesReported = $resultItems.Count
+    })
 
     return [pscustomobject][ordered]@{
         Archive = $working
         Results = @($resultItems.ToArray())
+        DiagnosticId = $DiagnosticId
     }
 }
 
@@ -1847,8 +2341,29 @@ function Handle-ApiRequest {
             bind = "$($script:BindAddress):$($script:Port)"
             startedAt = $script:StartedAt.ToString("o")
             staticReady = (Test-Path -LiteralPath $script:StaticRoot -PathType Container)
+            diagnostics = [pscustomobject][ordered]@{
+                enabled = $true
+                writeHealthy = [bool]$script:LogHealthy
+                lastEventAt = if ($null -eq $script:LastLogEventAt) { $null } else { $script:LastLogEventAt.ToString("o") }
+                lastSyncAt = if ($null -eq $script:LastSyncAt) { $null } else { $script:LastSyncAt.ToString("o") }
+                lastError = if ([string]::IsNullOrWhiteSpace($script:LastErrorCode)) {
+                    $null
+                } else {
+                    [pscustomobject][ordered]@{
+                        code = $script:LastErrorCode
+                        diagnosticId = $script:LastDiagnosticId
+                    }
+                }
+            }
             archive = Get-ArchiveStatistics -Archive $archive
         })
+        return
+    }
+
+    if (($Method -eq "GET") -and ($Path -eq "/api/diagnostics/download")) {
+        Test-RequestOrigin -Request $Context.Request
+        $bytes = Get-DiagnosticLogBytes
+        Write-ResponseBytes -Context $Context -Status 200 -ContentType "application/x-ndjson; charset=utf-8" -Bytes $bytes -FileName "StarDustArchive-diagnostics.jsonl" -NoStore
         return
     }
 
@@ -1865,6 +2380,10 @@ function Handle-ApiRequest {
         $base = Read-Archive
         $merge = Merge-UigfArchives -Base $base -Incoming $incoming
         Save-Archive -Archive $merge.Archive
+        Write-RunLog -Level Info -Event "archive.import.completed" -DiagnosticId ([string]$Context.DiagnosticId) -Details ([ordered]@{
+            added = [int]$merge.Added
+            total = [int]$merge.Total
+        })
         Write-JsonResponse -Context $Context -Value ([pscustomobject][ordered]@{
             ok = $true
             added = [int]$merge.Added
@@ -1879,7 +2398,7 @@ function Handle-ApiRequest {
         Test-RequestOrigin -Request $Context.Request
         $body = Read-RequestJson -Request $Context.Request -MaximumBytes $script:MaxSyncBodyBytes
         $base = Read-Archive
-        $sync = Invoke-ArchiveSync -Body $body -BaseArchive $base
+        $sync = Invoke-ArchiveSync -Body $body -BaseArchive $base -DiagnosticId ([string]$Context.DiagnosticId)
         Save-Archive -Archive $sync.Archive
         $added = 0
         foreach ($item in @($sync.Results)) {
@@ -1887,6 +2406,7 @@ function Handle-ApiRequest {
         }
         Write-JsonResponse -Context $Context -Value ([pscustomobject][ordered]@{
             ok = $true
+            diagnosticId = [string]$sync.DiagnosticId
             added = $added
             results = $sync.Results
             archive = Get-ArchiveStatistics -Archive $sync.Archive
@@ -1916,6 +2436,7 @@ function Handle-ApiRequest {
 
     if (($Method -eq "POST") -and ($Path -eq "/api/shutdown")) {
         Test-RequestOrigin -Request $Context.Request
+        Write-RunLog -Level Info -Event "service.stopping" -DiagnosticId ([string]$Context.DiagnosticId)
         Write-JsonResponse -Context $Context -Value ([pscustomobject][ordered]@{
             ok = $true
             message = "本機服務正在停止。"
@@ -1955,6 +2476,10 @@ function Handle-Request {
 
 function Start-StarDustArchiveService {
     [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    Write-RunLog -Level Info -Event "service.starting" -Details ([ordered]@{
+        version = $script:ServiceVersion
+        bind = "$($script:BindAddress):$($script:Port)"
+    })
     Initialize-ArchiveStore
 
     $listener = New-Object Net.Sockets.TcpListener -ArgumentList ([Net.IPAddress]::Parse($script:BindAddress)), $script:Port
@@ -1962,14 +2487,21 @@ function Start-StarDustArchiveService {
     try {
         $listener.Start(16)
     } catch {
+        Write-RunLog -Level Error -Event "listener.bind_failed" -Code "listen_failed" -Message $_.Exception.Message
         Throw-PublicError -Status 500 -Code "listen_failed" -Message "無法啟動 127.0.0.1:27183；請確認連接埠未被占用，或以系統管理員身分執行一次。"
     }
+
+    Write-RunLog -Level Info -Event "service.started" -Details ([ordered]@{
+        staticReady = (Test-Path -LiteralPath $script:StaticRoot -PathType Container)
+    })
 
     Write-Host ""
     Write-Host "星塵檔案已啟動：$($script:Prefix)" -ForegroundColor Cyan
     Write-Host "資料只儲存在 local\data\archive.json；關閉此視窗即可停止服務。" -ForegroundColor DarkGray
+    Write-Host "診斷日誌：local\data\logs\service.jsonl（不含 AuthKey／完整網址）" -ForegroundColor DarkGray
     if (-not (Test-Path -LiteralPath $script:StaticRoot -PathType Container)) {
         Write-Warning "尚未找到 release\app；API 可用，但介面要在前端發行建置完成後顯示。"
+        Write-RunLog -Level Warning -Event "static.missing" -Code "static_missing"
     }
     Write-Host ""
 
@@ -1981,6 +2513,7 @@ function Start-StarDustArchiveService {
             [void][Diagnostics.Process]::Start($browserStart)
         } catch {
             Write-Warning "無法自動開啟瀏覽器；請手動開啟 $($script:Prefix)"
+            Write-RunLog -Level Warning -Event "browser.open_failed" -Code $_.Exception.GetType().Name -Message $_.Exception.Message
         }
     }
 
@@ -2004,6 +2537,7 @@ function Start-StarDustArchiveService {
                         Client = $client
                         Stream = $stream
                         ResponseSent = $false
+                        DiagnosticId = New-DiagnosticId
                         Request = [pscustomobject]@{ HttpMethod = "GET" }
                     }
                 }
@@ -2016,6 +2550,7 @@ function Start-StarDustArchiveService {
         }
     } finally {
         $listener.Stop()
+        Write-RunLog -Level Info -Event "service.stopped"
     }
 }
 
@@ -2023,6 +2558,7 @@ try {
     Start-StarDustArchiveService
 } catch {
     $public = Get-PublicErrorInfo -ErrorRecord $_
+    Write-RunLog -Level Error -Event "service.crashed" -Code $public.Code -Message $public.Message
     Write-Error $public.Message
     exit 1
 }

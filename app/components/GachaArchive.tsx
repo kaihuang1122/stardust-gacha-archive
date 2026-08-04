@@ -275,7 +275,11 @@ export default function GachaArchive() {
         ),
       });
       const json = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(json.error?.message ?? json.message ?? "同步失敗");
+      if (!response.ok) {
+        const message = json.error?.message ?? json.message ?? "同步失敗";
+        const diagnostic = json.diagnosticId ? `（診斷編號 ${json.diagnosticId}）` : "";
+        throw new Error(`${message}${diagnostic}`);
+      }
       const refreshed = await fetch("/api/archive", { cache: "no-store" });
       if (!refreshed.ok) throw new Error("同步完成，但暫時無法重新載入本機檔案");
       const next = archiveFromUigf(await refreshed.json(), "service");
@@ -287,7 +291,17 @@ export default function GachaArchive() {
       }));
       setSyncOpen(false);
       setSyncUrl("");
-      setToast(`同步完成，目前共有 ${formatCompact(next.records.length)} 筆記錄`);
+      const resultSummary = Array.isArray(json.results)
+        ? json.results.map((result: { game: GameKey; status?: string; added?: number }) => {
+            const name = GAME_META[result.game]?.name ?? result.game;
+            if (result.status === "synced") return `${name} +${result.added ?? 0}`;
+            if (result.status === "not_found") return `${name}略過`;
+            return `${name}未完成`;
+          }).join("、")
+        : "";
+      setToast(
+        `同步完成${resultSummary ? `：${resultSummary}` : ""}；目前共有 ${formatCompact(next.records.length)} 筆記錄`,
+      );
     } catch (error) {
       setToast(error instanceof Error ? error.message : "同步失敗");
     } finally {
@@ -336,6 +350,10 @@ export default function GachaArchive() {
     }
     setStatus({ available: false });
     setToast("本機服務已停止；已載入的畫面仍可繼續瀏覽");
+  };
+
+  const downloadDiagnostics = () => {
+    window.location.href = "/api/diagnostics/download";
   };
 
   return (
@@ -653,6 +671,7 @@ export default function GachaArchive() {
         <div className="footer-links">
           <a href="https://uigf.org/zh/standards/uigf.html" target="_blank" rel="noreferrer">支援 UIGF v4.2 ↗</a>
           <span>資料預設只保留在本機</span>
+          {status.available && <button onClick={downloadDiagnostics}>下載診斷記錄</button>}
           {status.available && <button onClick={shutdownService}>停止本機服務</button>}
         </div>
       </footer>
@@ -677,7 +696,7 @@ export default function GachaArchive() {
               disabled={syncing}
             >
               <span className="sync-choice__icon">⌁</span>
-              <span><strong>{syncing ? "正在尋找並同步…" : "自動尋找三款遊戲"}</strong><small>掃描標準安裝位置，不需要貼網址</small></span>
+              <span><strong>{syncing ? "正在尋找並同步…" : "自動尋找可用遊戲"}</strong><small>只同步找到的遊戲；未安裝或未開頁面會略過</small></span>
               <b>建議</b>
             </button>
 
@@ -712,7 +731,7 @@ export default function GachaArchive() {
 
             <aside className="security-note">
               <span aria-hidden="true">✓</span>
-              <p><strong>臨時授權網址不會被保存</strong>只用來向官方 API 取得記錄，完成後立即從記憶體丟棄。</p>
+              <p><strong>臨時授權網址不會被保存</strong>診斷記錄也不含 AuthKey、完整網址或完整 UID。</p>
             </aside>
             {!status.available && (
               <p className="service-hint">這個預覽目前只能匯入檔案；請開啟下載包裡的「啟動星塵檔案」使用自動掃描。</p>

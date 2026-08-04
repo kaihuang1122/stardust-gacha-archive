@@ -210,7 +210,7 @@ function legacyToUigf(input: Record<string, unknown>): Record<string, unknown> |
     info: {
       export_timestamp: Math.floor(Date.now() / 1000),
       export_app: "星塵檔案（舊格式轉換）",
-      export_app_version: "1.0.1",
+      export_app_version: "1.0.2",
       version: "v4.2",
     },
     [game]: [{
@@ -369,7 +369,7 @@ export function toUigf(archive: ArchiveState): UigfFile {
     info: {
       export_timestamp: String(Math.floor(Date.now() / 1000)),
       export_app: "星塵檔案",
-      export_app_version: "1.0.1",
+      export_app_version: "1.0.2",
       version: "v4.2",
     },
   };

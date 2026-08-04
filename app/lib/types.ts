@@ -75,6 +75,16 @@ export interface ServiceStatus {
   bind?: string;
   startedAt?: string;
   staticReady?: boolean;
+  diagnostics?: {
+    enabled?: boolean;
+    writeHealthy?: boolean;
+    lastEventAt?: string | null;
+    lastSyncAt?: string | null;
+    lastError?: {
+      code?: string;
+      diagnosticId?: string;
+    } | null;
+  };
   archive?: {
     total?: number;
     games?: Partial<Record<GameKey, number>>;
