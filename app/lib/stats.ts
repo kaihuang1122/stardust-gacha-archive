@@ -10,6 +10,7 @@ export interface PityEvent {
 export interface PoolSummary {
   key: string;
   game: GameKey;
+  uid: string;
   type: string;
   label: string;
   current: number;
@@ -48,7 +49,12 @@ export function getPityEvents(records: PullRecord[]): PityEvent[] {
     }
   }
 
-  return events.sort((a, b) => compareRecord(b.record, a.record));
+  return events.sort((a, b) => (
+    b.record.time.localeCompare(a.record.time)
+    || b.record.id.localeCompare(a.record.id)
+    || a.record.game.localeCompare(b.record.game)
+    || a.record.uid.localeCompare(b.record.uid)
+  ));
 }
 
 export function getPoolSummaries(records: PullRecord[]): PoolSummary[] {
@@ -78,6 +84,7 @@ export function getPoolSummaries(records: PullRecord[]): PoolSummary[] {
       return {
         key,
         game: first.game,
+        uid: first.uid,
         type,
         label: getPoolLabel(first.game, type),
         current,

@@ -1,6 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { getMonthlyBuckets, getPityEvents } from "../app/lib/stats";
+import {
+  ALL_ACCOUNTS,
+  getAccountKey,
+  getScopedAccounts,
+  getScopedRecords,
+  maskUid,
+  normalizeAccountFilter,
+} from "../app/lib/accounts";
+import { getMonthlyBuckets, getPityEvents, getPoolSummaries } from "../app/lib/stats";
 import {
   getPityCap,
   getRarityLabel,
@@ -110,6 +118,34 @@ test("normalizes legacy Genshin pool 400 and merges duplicate account blocks", (
   const archive = archiveFromUigf(normalized, "import");
   assert.equal(archive.accounts.filter((account) => account.game === "hk4e").length, 1);
   assert.equal(archive.records.filter((record) => record.game === "hk4e").length, 2);
+});
+
+test("keeps same-game accounts separate and scopes every record by game plus UID", () => {
+  const input = fixture();
+  const second = clone(input.hk4e[0]);
+  second.uid = "900000002";
+  second.list[0].name = "第二帳號角色";
+  second.list[0].time = "2026-08-04 12:00:00";
+  input.hk4e.push(second);
+
+  const archive = archiveFromUigf(parseUigf(input), "import");
+  const accountKey = getAccountKey({ game: "hk4e", uid: "900000002" });
+  const scopedRecords = getScopedRecords(archive.records, "hk4e", accountKey);
+  const scopedAccounts = getScopedAccounts(archive.accounts, "hk4e", accountKey);
+
+  assert.equal(archive.records.filter((record) => record.game === "hk4e").length, 2);
+  assert.equal(archive.accounts.filter((account) => account.game === "hk4e").length, 2);
+  assert.equal(scopedRecords.length, 1);
+  assert.equal(scopedRecords[0].name, "第二帳號角色");
+  assert.equal(scopedAccounts.length, 1);
+  assert.equal(scopedAccounts[0].uid, "900000002");
+  assert.equal(maskUid(scopedAccounts[0].uid), "900•••02");
+  assert.equal(normalizeAccountFilter(accountKey, archive.accounts, "hkrpg"), ALL_ACCOUNTS);
+  assert.equal(getPityEvents(archive.records)[0].record.uid, "900000002");
+  assert.equal(
+    getPoolSummaries(archive.records).some((pool) => pool.uid === "900000002"),
+    true,
+  );
 });
 
 test("rejects lossy IDs, invalid dates, pool types, and missing Star Rail gacha_id", () => {

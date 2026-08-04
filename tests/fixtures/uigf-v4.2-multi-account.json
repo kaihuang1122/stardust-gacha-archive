@@ -1,0 +1,79 @@
+{
+  "info": {
+    "export_timestamp": "1785772800",
+    "export_app": "星塵檔案多帳號測試",
+    "export_app_version": "1.0.0",
+    "version": "v4.2"
+  },
+  "hk4e": [
+    {
+      "uid": "900000001",
+      "timezone": 8,
+      "lang": "zh-tw",
+      "list": [
+        {
+          "uigf_gacha_type": "301",
+          "gacha_type": "301",
+          "item_id": "15501",
+          "count": "1",
+          "time": "2026-08-01 10:00:00",
+          "name": "測試武器甲",
+          "item_type": "武器",
+          "rank_type": "3",
+          "id": "1736000000000001001"
+        },
+        {
+          "uigf_gacha_type": "301",
+          "gacha_type": "301",
+          "item_id": "10000089",
+          "count": "1",
+          "time": "2026-08-01 10:05:00",
+          "name": "第一帳號角色",
+          "item_type": "角色",
+          "rank_type": "5",
+          "id": "1736000000000001002"
+        }
+      ]
+    },
+    {
+      "uid": "900000002",
+      "timezone": 8,
+      "lang": "zh-tw",
+      "list": [
+        {
+          "uigf_gacha_type": "301",
+          "gacha_type": "301",
+          "item_id": "15502",
+          "count": "1",
+          "time": "2026-08-02 11:00:00",
+          "name": "測試武器乙",
+          "item_type": "武器",
+          "rank_type": "3",
+          "id": "1736000000000001001"
+        },
+        {
+          "uigf_gacha_type": "301",
+          "gacha_type": "301",
+          "item_id": "15503",
+          "count": "1",
+          "time": "2026-08-02 11:05:00",
+          "name": "測試武器丙",
+          "item_type": "武器",
+          "rank_type": "3",
+          "id": "1736000000000002002"
+        },
+        {
+          "uigf_gacha_type": "301",
+          "gacha_type": "301",
+          "item_id": "10000090",
+          "count": "1",
+          "time": "2026-08-02 11:10:00",
+          "name": "第二帳號角色",
+          "item_type": "角色",
+          "rank_type": "5",
+          "id": "1736000000000002003"
+        }
+      ]
+    }
+  ]
+}

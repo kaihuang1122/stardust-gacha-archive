@@ -58,6 +58,18 @@ test("offers a separate automatic sync action for each game", async () => {
   assert.doesNotMatch(component, /自動尋找可用遊戲/);
 });
 
+test("provides a game-qualified account selector for the whole dashboard", async () => {
+  const component = await readFile(
+    new URL("../app/components/GachaArchive.tsx", import.meta.url),
+    "utf8",
+  );
+
+  assert.match(component, /className="account-picker"/);
+  assert.match(component, /全部帳號（彙總/);
+  assert.match(component, /getScopedRecords\(archive\.records, gameFilter, effectiveAccountFilter\)/);
+  assert.match(component, /UID \{maskUid\(pool\.uid\)\}/);
+});
+
 test("ships the local static build and social card", async () => {
   await Promise.all([
     access(new URL("../release/app/index.html", import.meta.url)),

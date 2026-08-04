@@ -21,7 +21,7 @@ try {
   assert.equal(status.response.status, 200);
   assert.equal(status.json.ok, true);
   assert.equal(status.json.service, "StarDustArchive");
-  assert.equal(status.json.serviceVersion, "1.0.3");
+  assert.equal(status.json.serviceVersion, "1.0.4");
   assert.equal(status.json.bind, new URL(baseUrl).host);
   assert.equal(status.json.staticReady, true);
   assert.equal(status.json.diagnostics.enabled, true);
@@ -72,6 +72,28 @@ try {
   assert.equal(uigf.json.info.version, "v4.2");
   assert.equal(uigf.json.nap[0].list[0].rank_type, "4");
 
+  const multiAccountFixture = await readFile(
+    new URL("./fixtures/uigf-v4.2-multi-account.json", import.meta.url),
+    "utf8",
+  );
+  const multiAccountImport = await expectJson("/api/import", {
+    method: "POST",
+    headers: { ...originHeaders, "content-type": "application/json" },
+    body: multiAccountFixture,
+  });
+  assert.equal(multiAccountImport.response.status, 200);
+  assert.equal(multiAccountImport.json.added, 5);
+  assert.equal(multiAccountImport.json.total, 8);
+
+  const multiAccountArchive = await expectJson("/api/archive");
+  assert.equal(multiAccountArchive.json.hk4e.length, 2);
+  assert.equal(
+    multiAccountArchive.json.hk4e.filter((account) => (
+      account.list.some((item) => item.id === "1736000000000001001")
+    )).length,
+    2,
+  );
+
   const secret = "TOPSECRET-NOT-FOR-OUTPUT";
   const rejected = await expectJson("/api/sync", {
     method: "POST",
@@ -93,7 +115,7 @@ try {
   assert.doesNotMatch(diagnostics, new RegExp(secret));
   for (const line of diagnostics.split(/\r?\n/).filter(Boolean)) JSON.parse(line);
 
-  console.log("service smoke: status, diagnostics, static UI, import dedupe, exports, and URL rejection passed");
+  console.log("service smoke: status, multi-account import, diagnostics, static UI, dedupe, exports, and URL rejection passed");
 } finally {
   try {
     await fetch(`${baseUrl}/api/shutdown`, { method: "POST", headers: originHeaders });

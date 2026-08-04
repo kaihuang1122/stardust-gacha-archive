@@ -3,6 +3,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { DEMO_ARCHIVE } from "../lib/demo-data";
 import {
+  ALL_ACCOUNTS,
+  getAccountKey,
+  getScopedAccounts,
+  getScopedRecords,
+  maskUid,
+  normalizeAccountFilter,
+  type AccountFilter,
+} from "../lib/accounts";
+import {
   getAveragePity,
   getMonthlyBuckets,
   getPityEvents,
@@ -116,6 +125,7 @@ export default function GachaArchive() {
   const [archive, setArchive] = useState<ArchiveState>(DEMO_ARCHIVE);
   const [status, setStatus] = useState<ServiceStatus>({ available: false });
   const [gameFilter, setGameFilter] = useState<GameFilter>("all");
+  const [accountFilter, setAccountFilter] = useState<AccountFilter>(ALL_ACCOUNTS);
   const [rankFilter, setRankFilter] = useState<RankFilter>("all");
   const [query, setQuery] = useState("");
   const [visibleCount, setVisibleCount] = useState(12);
@@ -170,14 +180,24 @@ export default function GachaArchive() {
     return () => window.clearTimeout(timer);
   }, [toast]);
 
-  useEffect(() => setVisibleCount(12), [gameFilter, rankFilter, query]);
-
+  const effectiveAccountFilter = normalizeAccountFilter(
+    accountFilter,
+    archive.accounts,
+    gameFilter,
+  );
+  const accountOptions = useMemo(
+    () => [...archive.accounts].sort((a, b) => (
+      GAME_ORDER.indexOf(a.game) - GAME_ORDER.indexOf(b.game)
+      || a.uid.localeCompare(b.uid)
+    )),
+    [archive.accounts],
+  );
+  const visibleAccountOptions = accountOptions.filter(
+    (account) => gameFilter === "all" || account.game === gameFilter,
+  );
   const gameRecords = useMemo(
-    () =>
-      archive.records.filter(
-        (record) => gameFilter === "all" || record.game === gameFilter,
-      ),
-    [archive.records, gameFilter],
+    () => getScopedRecords(archive.records, gameFilter, effectiveAccountFilter),
+    [archive.records, effectiveAccountFilter, gameFilter],
   );
   const pityEvents = useMemo(() => getPityEvents(gameRecords), [gameRecords]);
   const poolSummaries = useMemo(() => getPoolSummaries(gameRecords), [gameRecords]);
@@ -207,9 +227,42 @@ export default function GachaArchive() {
 
   const maxMonth = Math.max(1, ...monthly.map((bucket) => bucket.total));
   const gameCount = new Set(gameRecords.map((record) => record.game)).size;
-  const accountCount = archive.accounts.filter(
-    (account) => gameFilter === "all" || account.game === gameFilter,
+  const accountCount = getScopedAccounts(
+    archive.accounts,
+    gameFilter,
+    effectiveAccountFilter,
   ).length;
+  const deepestPool = poolSummaries.length
+    ? poolSummaries.reduce((deepest, pool) => (
+        pool.current > deepest.current ? pool : deepest
+      ))
+    : null;
+
+  const handleGameFilterChange = (nextGame: GameFilter) => {
+    setGameFilter(nextGame);
+    if (
+      nextGame === "all"
+      || (
+        effectiveAccountFilter !== ALL_ACCOUNTS
+        && !effectiveAccountFilter.startsWith(`${nextGame}:`)
+      )
+    ) {
+      setAccountFilter(ALL_ACCOUNTS);
+    }
+    setVisibleCount(12);
+  };
+
+  const handleAccountFilterChange = (value: string) => {
+    const nextAccount = value as AccountFilter;
+    setAccountFilter(nextAccount);
+    if (nextAccount !== ALL_ACCOUNTS) {
+      const account = archive.accounts.find(
+        (candidate) => getAccountKey(candidate) === nextAccount,
+      );
+      if (account) setGameFilter(account.game);
+    }
+    setVisibleCount(12);
+  };
 
   const persistBrowserCopy = (next: ArchiveState) => {
     localStorage.setItem(LOCAL_CACHE_KEY, JSON.stringify(toUigf(next)));
@@ -454,27 +507,58 @@ export default function GachaArchive() {
         </aside>
       )}
 
-      <nav className="game-tabs" aria-label="切換遊戲">
-        <button
-          className={gameFilter === "all" ? "is-active" : ""}
-          onClick={() => setGameFilter("all")}
-        >
-          全部遊戲 <span>{archive.records.length}</span>
-        </button>
-        {GAME_ORDER.map((game) => {
-          const count = archive.records.filter((record) => record.game === game).length;
-          return (
-            <button
-              key={game}
-              className={gameFilter === game ? "is-active" : ""}
-              onClick={() => setGameFilter(game)}
+      <div className="archive-scope">
+        <nav className="game-tabs" aria-label="切換遊戲">
+          <button
+            className={gameFilter === "all" ? "is-active" : ""}
+            onClick={() => handleGameFilterChange("all")}
+          >
+            全部遊戲 <span>{archive.records.length}</span>
+          </button>
+          {GAME_ORDER.map((game) => {
+            const count = archive.records.filter((record) => record.game === game).length;
+            return (
+              <button
+                key={game}
+                className={gameFilter === game ? "is-active" : ""}
+                onClick={() => handleGameFilterChange(game)}
+              >
+                <GameMark game={game} small />
+                {GAME_META[game].name} <span>{count}</span>
+              </button>
+            );
+          })}
+        </nav>
+        {archive.accounts.length > 1 && (
+          <label className="account-picker" htmlFor="account-filter">
+            <span>查看帳號</span>
+            <select
+              id="account-filter"
+              value={effectiveAccountFilter}
+              onChange={(event) => handleAccountFilterChange(event.target.value)}
             >
-              <GameMark game={game} small />
-              {GAME_META[game].name} <span>{count}</span>
-            </button>
-          );
-        })}
-      </nav>
+              <option value={ALL_ACCOUNTS}>
+                {gameFilter === "all"
+                  ? `全部帳號（彙總 ${visibleAccountOptions.length}）`
+                  : `${GAME_META[gameFilter].name} · 全部帳號（彙總 ${visibleAccountOptions.length}）`}
+              </option>
+              {GAME_ORDER.map((game) => {
+                const accounts = visibleAccountOptions.filter((account) => account.game === game);
+                if (!accounts.length) return null;
+                return (
+                  <optgroup key={game} label={GAME_META[game].name}>
+                    {accounts.map((account) => (
+                      <option key={getAccountKey(account)} value={getAccountKey(account)}>
+                        {GAME_META[game].name} · UID {maskUid(account.uid)}
+                      </option>
+                    ))}
+                  </optgroup>
+                );
+              })}
+            </select>
+          </label>
+        )}
+      </div>
 
       <section className="stats-grid" aria-label="統計摘要">
         <StatCard
@@ -495,8 +579,10 @@ export default function GachaArchive() {
         />
         <StatCard
           eyebrow="目前最深保底"
-          value={poolSummaries[0] ? `${Math.max(...poolSummaries.map((pool) => pool.current))} 抽` : "—"}
-          note={poolSummaries.length ? `${poolSummaries.length} 個卡池分組` : "尚無卡池資料"}
+          value={deepestPool ? `${deepestPool.current} 抽` : "—"}
+          note={deepestPool
+            ? `${GAME_META[deepestPool.game].name} · UID ${maskUid(deepestPool.uid)}`
+            : "尚無卡池資料"}
         />
       </section>
 
@@ -554,11 +640,11 @@ export default function GachaArchive() {
           </div>
           <div className="gold-list">
             {pityEvents.slice(0, 4).map(({ record, pity }) => (
-              <div className="gold-row" key={`${record.game}:${record.id}`}>
+              <div className="gold-row" key={`${record.game}:${record.uid}:${record.id}`}>
                 <GameMark game={record.game} />
                 <div>
                   <strong>{record.name}</strong>
-                  <span>{getPoolLabel(record.game, record.gachaType)} · {record.time.slice(0, 10)}</span>
+                  <span>{getPoolLabel(record.game, record.gachaType)} · UID {maskUid(record.uid)} · {record.time.slice(0, 10)}</span>
                 </div>
                 <div className="pity-ticket">
                   <strong>{pity}</strong>
@@ -587,7 +673,7 @@ export default function GachaArchive() {
                   <GameMark game={pool.game} small />
                   <div>
                     <strong>{pool.label}</strong>
-                    <span>{GAME_META[pool.game].name} · 累計 {pool.total} 抽</span>
+                    <span>{GAME_META[pool.game].name} · UID {maskUid(pool.uid)} · 累計 {pool.total} 抽</span>
                   </div>
                   <b>{pool.current}<small> / {pool.cap}</small></b>
                 </div>
@@ -623,7 +709,10 @@ export default function GachaArchive() {
               <span aria-hidden="true">⌕</span>
               <input
                 value={query}
-                onChange={(event) => setQuery(event.target.value)}
+                onChange={(event) => {
+                  setQuery(event.target.value);
+                  setVisibleCount(12);
+                }}
                 placeholder="搜尋名稱或卡池"
                 aria-label="搜尋抽卡記錄"
               />
@@ -633,7 +722,10 @@ export default function GachaArchive() {
                 <button
                   key={rank}
                   className={rankFilter === rank ? "is-active" : ""}
-                  onClick={() => setRankFilter(rank)}
+                  onClick={() => {
+                    setRankFilter(rank);
+                    setVisibleCount(12);
+                  }}
                 >
                   {rank === "all" ? "全部" : rank === "high" ? "5★ / S" : "4★ / A"}
                 </button>
@@ -778,7 +870,7 @@ function RecordRow({ record }: { record: PullRecord }) {
       <td><strong>{record.name}</strong><small>{record.itemType}</small></td>
       <td><span className={`rarity rarity--${isHighRarity(record) ? "high" : isMidRarity(record) ? "mid" : "base"}`}>{getRarityLabel(record)}</span></td>
       <td>{getPoolLabel(record.game, record.gachaType)}</td>
-      <td><code>{record.uid.replace(/^(\d{3})\d+(\d{2})$/, "$1•••$2")}</code></td>
+      <td><code>{maskUid(record.uid)}</code></td>
     </tr>
   );
 }

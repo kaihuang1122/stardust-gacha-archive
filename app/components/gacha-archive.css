@@ -413,13 +413,19 @@ button {
   cursor: pointer;
 }
 
-.game-tabs {
+.archive-scope {
   min-height: 54px;
+  display: flex;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+
+.game-tabs {
+  min-width: 0;
+  flex: 1;
   display: flex;
   align-items: stretch;
   gap: 2px;
-  border-top: 1px solid var(--line);
-  border-bottom: 1px solid var(--line);
 }
 
 .game-tabs button {
@@ -458,6 +464,39 @@ button {
   color: #9a9d98;
   font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
   font-size: 10px;
+}
+
+.account-picker {
+  min-width: 260px;
+  padding: 7px 12px 7px 16px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  border-left: 1px solid var(--line);
+  color: #747873;
+  font-size: 9px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+.account-picker select {
+  min-width: 0;
+  height: 36px;
+  flex: 1;
+  padding: 0 30px 0 10px;
+  border: 1px solid var(--line-dark);
+  border-radius: 7px;
+  background: #fff;
+  color: var(--ink);
+  font-size: 10px;
+  outline: 0;
+  cursor: pointer;
+}
+
+.account-picker select:focus-visible {
+  border-color: var(--green);
+  box-shadow: 0 0 0 2px rgba(31, 105, 77, 0.15);
 }
 
 .game-mark {
@@ -1498,6 +1537,28 @@ footer p {
   .game-tabs button {
     min-width: max-content;
     padding: 0 12px;
+  }
+
+  .archive-scope {
+    align-items: stretch;
+    flex-direction: column;
+  }
+
+  .game-tabs {
+    min-height: 54px;
+  }
+
+  .account-picker {
+    width: 100%;
+    min-width: 0;
+    min-height: 58px;
+    padding: 7px 12px;
+    border-top: 1px solid var(--line);
+    border-left: 0;
+  }
+
+  .account-picker select {
+    min-height: 44px;
   }
 
   .stats-grid {
