@@ -1,6 +1,6 @@
 {
   "name": "stardust-gacha-archive",
-  "version": "1.0.5",
+  "version": "1.1.0",
   "private": true,
   "engines": {
     "node": ">=22.13.0"

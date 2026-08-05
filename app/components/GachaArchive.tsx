@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { DEMO_ARCHIVE } from "../lib/demo-data";
 import {
   ALL_ACCOUNTS,
@@ -44,6 +44,28 @@ const LOCAL_CACHE_KEY = "stardust-archive-uigf-v4";
 
 type RankFilter = "all" | "high" | "mid";
 type UigfExportTarget = "all" | "game" | "account";
+
+interface DesktopHostBridge {
+  postMessage(message: { type: "close-app" }): void;
+}
+
+function getDesktopHostBridge(): DesktopHostBridge | undefined {
+  return (window as unknown as {
+    chrome?: { webview?: DesktopHostBridge };
+  }).chrome?.webview;
+}
+
+function subscribeDesktopHost(): () => void {
+  return () => undefined;
+}
+
+function getDesktopHostSnapshot(): boolean {
+  return typeof window !== "undefined" && Boolean(getDesktopHostBridge());
+}
+
+function getDesktopHostServerSnapshot(): boolean {
+  return false;
+}
 
 function downloadText(filename: string, content: string, type: string) {
   const blob = new Blob([content], { type });
@@ -145,6 +167,11 @@ export default function GachaArchive() {
   const [syncing, setSyncing] = useState(false);
   const [syncingGame, setSyncingGame] = useState<GameKey | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const desktopHost = useSyncExternalStore(
+    subscribeDesktopHost,
+    getDesktopHostSnapshot,
+    getDesktopHostServerSnapshot,
+  );
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -469,6 +496,12 @@ export default function GachaArchive() {
   };
 
   const shutdownService = async () => {
+    const bridge = getDesktopHostBridge();
+    if (desktopHost && bridge) {
+      setToast("正在關閉星塵檔案…");
+      bridge.postMessage({ type: "close-app" });
+      return;
+    }
     try {
       await fetch("/api/shutdown", { method: "POST" });
     } catch {
@@ -880,7 +913,11 @@ export default function GachaArchive() {
           <a href="https://uigf.org/zh/standards/uigf.html" target="_blank" rel="noreferrer">支援 UIGF v4.2 ↗</a>
           <span>資料預設只保留在本機</span>
           {status.available && <button onClick={downloadDiagnostics}>下載診斷記錄</button>}
-          {status.available && <button onClick={shutdownService}>停止本機服務</button>}
+          {status.available && (
+            <button onClick={shutdownService}>
+              {desktopHost ? "關閉應用程式" : "停止本機服務"}
+            </button>
+          )}
         </div>
       </footer>
 

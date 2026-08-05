@@ -22,6 +22,9 @@ export async function generateMetadata(): Promise<Metadata> {
     metadataBase,
     title,
     description,
+    icons: {
+      icon: "/icon.svg",
+    },
     openGraph: {
       title,
       description,

@@ -86,10 +86,23 @@ test("offers explicit full, current-game, and current-account UIGF exports", asy
   assert.doesNotMatch(component, /filenameScope\s*=.*\$\{selectedAccount\.uid\}/);
 });
 
+test("bridges the footer shutdown action to the desktop host", async () => {
+  const component = await readFile(
+    new URL("../app/components/GachaArchive.tsx", import.meta.url),
+    "utf8",
+  );
+
+  assert.match(component, /getDesktopHostBridge/);
+  assert.match(component, /bridge\.postMessage\(\{ type: "close-app" \}\)/);
+  assert.match(component, /desktopHost \? "關閉應用程式" : "停止本機服務"/);
+});
+
 test("ships the local static build and social card", async () => {
   await Promise.all([
     access(new URL("../release/app/index.html", import.meta.url)),
     access(new URL("../release/app/assets/", import.meta.url)),
+    access(new URL("../release/app/icon.svg", import.meta.url)),
     access(new URL("../public/og.png", import.meta.url)),
+    access(new URL("../public/icon.svg", import.meta.url)),
   ]);
 });
