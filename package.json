@@ -1,6 +1,6 @@
 {
   "name": "stardust-gacha-archive",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "private": true,
   "engines": {
     "node": ">=22.13.0"
@@ -11,7 +11,7 @@
     "build:local": "vite build --config vite.local.config.ts",
     "build:all": "pnpm run build && pnpm run build:local",
     "start": "vinext start",
-    "test": "vinext build && node --test tests/*.test.mjs",
+    "test": "vinext build && node --test tests/*.test.mjs && tsx --test tests/data-layer.test.ts",
     "lint": "eslint . --ignore-pattern dist --ignore-pattern .next",
     "db:generate": "drizzle-kit generate"
   },
@@ -34,6 +34,7 @@
     "eslint-config-next": "16.2.6",
     "react-server-dom-webpack": "19.2.6",
     "tailwindcss": "4.2.1",
+    "tsx": "4.23.4",
     "typescript": "5.9.3",
     "vinext": "0.0.50",
     "vite": "8.0.13",

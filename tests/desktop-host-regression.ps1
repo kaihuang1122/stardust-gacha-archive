@@ -80,6 +80,7 @@ Assert-Match $mainForm 'JavaScriptSerializer' "Service status is not parsed as J
 foreach ($field in @('ok', 'staticReady', 'service', 'serviceVersion', 'bind')) {
     Assert-Match $mainForm "status\.$field" "Service compatibility does not validate status.$field."
 }
+Assert-Match $mainForm 'httpClient\.Timeout\s*=\s*TimeSpan\.FromSeconds\((?:[3-9][0-9]|[1-9][0-9]{2,})\)' "Desktop startup handshake timeout is too short for a legacy archive migration."
 
 # The React close command must cross the WebView boundary explicitly.  The
 # host, rather than page JavaScript, remains responsible for process cleanup.

@@ -19,6 +19,10 @@ const DIGITS = /^\d+$/;
 const RECORD_ID = /^\d{1,19}$/;
 const RECORD_TIME = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/;
 
+interface ParseOptions {
+  allowIncompleteGenshinItemId?: boolean;
+}
+
 function isObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
@@ -102,13 +106,25 @@ function normalizeHk4eCanonicalType(value: string): string {
   return value === "400" ? "301" : value;
 }
 
-function normalizeRecord(game: GameKey, value: unknown, path: string): UigfItem {
+function normalizeRecord(
+  game: GameKey,
+  value: unknown,
+  path: string,
+  options: ParseOptions,
+): UigfItem {
   if (!isObject(value)) invalid(path, "每筆記錄都必須是物件");
 
   if (typeof value.id !== "string" || !RECORD_ID.test(value.id)) {
     invalid(`${path}.id`, "必須是 1–19 位數字字串；不可使用可能失真的 JSON 數字");
   }
-  const itemId = requiredString(value.item_id, `${path}.item_id`);
+  const itemId = game === "hk4e"
+    && options.allowIncompleteGenshinItemId
+    && (
+      typeof value.item_id === "undefined"
+      || (typeof value.item_id === "string" && !value.item_id.trim())
+    )
+    ? ""
+    : requiredString(value.item_id, `${path}.item_id`);
   const time = requiredString(value.time, `${path}.time`);
   if (!isValidRecordTime(time)) {
     invalid(`${path}.time`, "格式必須是 YYYY-MM-DD HH:mm:ss，且日期時間必須有效");
@@ -168,7 +184,12 @@ function normalizeRecord(game: GameKey, value: unknown, path: string): UigfItem 
   return item;
 }
 
-function normalizeAccount(game: GameKey, value: unknown, index: number): UigfAccount {
+function normalizeAccount(
+  game: GameKey,
+  value: unknown,
+  index: number,
+  options: ParseOptions,
+): UigfAccount {
   const path = `${game}[${index}]`;
   if (!isObject(value)) invalid(path, "帳號資料必須是物件");
   if (!Array.isArray(value.list)) invalid(`${path}.list`, "必須是陣列");
@@ -178,7 +199,7 @@ function normalizeAccount(game: GameKey, value: unknown, index: number): UigfAcc
     timezone: normalizeTimezone(value.timezone, `${path}.timezone`),
     lang: normalizeLang(value.lang, `${path}.lang`),
     list: value.list.map((item, itemIndex) =>
-      normalizeRecord(game, item, `${path}.list[${itemIndex}]`)),
+      normalizeRecord(game, item, `${path}.list[${itemIndex}]`, options)),
   };
 }
 
@@ -210,7 +231,7 @@ function legacyToUigf(input: Record<string, unknown>): Record<string, unknown> |
     info: {
       export_timestamp: Math.floor(Date.now() / 1000),
       export_app: "星塵檔案（舊格式轉換）",
-      export_app_version: "1.1.0",
+      export_app_version: "1.1.1",
       version: "v4.2",
     },
     [game]: [{
@@ -250,7 +271,7 @@ function accountToRecords(game: GameKey, account: UigfAccount): PullRecord[] {
   }));
 }
 
-export function parseUigf(input: unknown): UigfFile {
+function parseUigfWithOptions(input: unknown, options: ParseOptions): UigfFile {
   if (!isObject(input)) throw new Error("檔案不是有效的 JSON 物件");
 
   const source = legacyToUigf(input) ?? input;
@@ -280,14 +301,25 @@ export function parseUigf(input: unknown): UigfFile {
     if (!(game in source)) continue;
     const accounts = source[game];
     if (!Array.isArray(accounts)) invalid(game, "必須是帳號陣列");
-    result[game] = accounts.map((account, index) => normalizeAccount(game, account, index));
+    result[game] = accounts.map((account, index) => (
+      normalizeAccount(game, account, index, options)
+    ));
   }
 
   return result;
 }
 
+export function parseUigf(input: unknown): UigfFile {
+  return parseUigfWithOptions(input, {});
+}
+
 export function archiveFromUigf(input: unknown, source: ArchiveState["source"]): ArchiveState {
-  const uigf = parseUigf(input);
+  const uigf = parseUigfWithOptions(input, {
+    // Older local archives can contain the empty item_id returned by Genshin's API.
+    // Keep this compatibility path private to trusted service responses: imported
+    // UIGF files still go through parseUigf's strict v4 validation.
+    allowIncompleteGenshinItemId: source === "service",
+  });
   const accountMap = new Map<string, AccountInfo>();
   const records: PullRecord[] = [];
 
@@ -337,6 +369,13 @@ export function mergeArchives(base: ArchiveState, incoming: ArchiveState): Archi
 }
 
 function recordToUigfItem(record: PullRecord): UigfItem {
+  if (!record.itemId?.trim()) {
+    const gameLabel = record.game === "hk4e" ? "原神" : record.game;
+    throw new Error(
+      `${gameLabel}記錄 ${record.id} 尚未補齊 item_id，無法匯出有效 UIGF；請先重新同步或更新本機資料`,
+    );
+  }
+
   const base: UigfItem = {
     id: record.id,
     item_id: record.itemId,
@@ -369,7 +408,7 @@ export function toUigf(archive: ArchiveState): UigfFile {
     info: {
       export_timestamp: String(Math.floor(Date.now() / 1000)),
       export_app: "星塵檔案",
-      export_app_version: "1.1.0",
+      export_app_version: "1.1.1",
       version: "v4.2",
     },
   };

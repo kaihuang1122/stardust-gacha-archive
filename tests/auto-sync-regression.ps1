@@ -51,12 +51,19 @@ function Find-CapturedGachaUrl {
             if ($Game -in @("hkrpg", "nap")) { return [pscustomobject]@{ Game = $Game } }
             return $null
         }
+        "unknown_first" {
+            if ($Game -in @("hk4e", "hkrpg")) { return [pscustomobject]@{ Game = $Game } }
+            return $null
+        }
     }
     return $null
 }
 
 function Sync-OneGame {
     param($Captured, $BaseArchive)
+    if (($script:Scenario -eq "unknown_first") -and ($Captured.Game -eq "hk4e")) {
+        Throw-PublicError -Status 422 -Code "unresolved_item_id" -Message "unknown Genshin item"
+    }
     if (($script:Scenario -in @("partial_stale", "all_stale", "manual_stale")) -and ($Captured.Game -eq "nap")) {
         Throw-PublicError -Status 401 -Code "gacha_url_expired" -Message "expired candidate"
     }
@@ -117,4 +124,20 @@ try {
 }
 Assert-True $manualFailed "Manual single-URL sync did not remain fail-fast."
 
-Write-Output "auto sync regression: targeted single-game scan, missing games skip, stale isolation, all-failed error, and manual fail-fast passed"
+$script:Scenario = "unknown_first"
+$unknownFirst = Invoke-ArchiveSync -Body ([pscustomobject]@{}) -BaseArchive $baseArchive -DiagnosticId "diag-unknown-first"
+Assert-True ($unknownFirst.Archive.marker -eq "hkrpg") "An unknown Genshin name discarded another game's successful sync."
+Assert-True (($unknownFirst.Results | Where-Object game -eq "hk4e").status -eq "failed") "The unresolved Genshin item was not reported as failed."
+Assert-True (($unknownFirst.Results | Where-Object game -eq "hk4e").error.code -eq "unresolved_item_id") "The unresolved Genshin item lost its concrete error code."
+Assert-True (($unknownFirst.Results | Where-Object game -eq "hkrpg").status -eq "synced") "A later game's successful sync was not retained."
+Assert-True (($unknownFirst.Results | Where-Object game -eq "nap").status -eq "not_found") "An unrelated missing game was not reported independently."
+
+$targetedUnknownFailed = $false
+try {
+    [void](Invoke-ArchiveSync -Body ([pscustomobject]@{ game = "hk4e" }) -BaseArchive $baseArchive -DiagnosticId "diag-targeted-unknown")
+} catch {
+    $targetedUnknownFailed = (Get-PublicErrorInfo -ErrorRecord $_).Code -eq "unresolved_item_id"
+}
+Assert-True $targetedUnknownFailed "Targeted Genshin sync did not fail with unresolved_item_id."
+
+Write-Output "auto sync regression: targeted scan, missing-game skip, stale and unknown-item isolation, all-failed error, and single-game fail-fast passed"

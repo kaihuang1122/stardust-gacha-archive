@@ -68,8 +68,11 @@ $outputPath = Join-Path $binRoot $appExeName
 $manifestPath = Join-Path $desktopRoot "app.manifest"
 $iconPath = Join-Path $desktopRoot "icon.ico"
 $serviceSource = Join-Path $projectRoot "local\StarDustArchive.ps1"
-$localLauncherSource = Join-Path $projectRoot "local\啟動星塵檔案.cmd"
+$metadataSource = Join-Path $projectRoot "local\metadata"
+$localLauncherName = ((0x555F, 0x52D5, 0x661F, 0x5875, 0x6A94, 0x6848 | ForEach-Object { [char]$_ }) -join "") + ".cmd"
+$localLauncherSource = Join-Path (Join-Path $projectRoot "local") $localLauncherName
 $staticSource = Join-Path $projectRoot "release\app"
+$thirdPartyNoticesSource = Join-Path $projectRoot "THIRD-PARTY-NOTICES.md"
 $sources = @(
     (Join-Path $desktopRoot "Program.cs"),
     (Join-Path $desktopRoot "MainForm.cs"),
@@ -104,7 +107,7 @@ if ($LASTEXITCODE -ne 0) {
 Copy-Item -LiteralPath $coreDll, $winFormsDll, $loaderDll -Destination $binRoot -Force
 Copy-Item -LiteralPath $licensePath -Destination (Join-Path $binRoot "WebView2-LICENSE.txt") -Force
 
-foreach ($payloadSource in @($serviceSource, $staticSource)) {
+foreach ($payloadSource in @($serviceSource, $metadataSource, $staticSource, $thirdPartyNoticesSource)) {
     if (-not (Test-Path -LiteralPath $payloadSource)) {
         throw "Missing desktop runtime payload: $payloadSource"
     }
@@ -113,6 +116,8 @@ $localOutput = Join-Path $binRoot "local"
 $staticOutput = Join-Path $binRoot "release\app"
 New-Item -ItemType Directory -Path $localOutput, $staticOutput -Force | Out-Null
 Copy-Item -LiteralPath $serviceSource -Destination $localOutput -Force
+Copy-Item -LiteralPath $metadataSource -Destination $localOutput -Recurse -Force
+Copy-Item -LiteralPath $thirdPartyNoticesSource -Destination $binRoot -Force
 if (Test-Path -LiteralPath $localLauncherSource -PathType Leaf) {
     Copy-Item -LiteralPath $localLauncherSource -Destination $localOutput -Force
 }
@@ -124,6 +129,9 @@ $artifacts = @(
     (Join-Path $binRoot "Microsoft.Web.WebView2.WinForms.dll"),
     (Join-Path $binRoot "WebView2Loader.dll"),
     (Join-Path $localOutput "StarDustArchive.ps1"),
+    (Join-Path $localOutput "metadata\genshin-item-map.json"),
+    (Join-Path $localOutput "metadata\HoYo.Gacha-LICENSE-MIT.txt"),
+    (Join-Path $binRoot "THIRD-PARTY-NOTICES.md"),
     (Join-Path $staticOutput "index.html")
 )
 foreach ($artifact in $artifacts) {

@@ -11,6 +11,7 @@
 - 原神、星穹鐵道與絕區零各有獨立自動同步按鍵；每次只掃描使用者選擇的一款遊戲。
 - 支援 HoYoPlay 登錄的自訂安裝位置、執行中的遊戲位置、LocalLow 日誌與常見新舊 launcher 位置。
 - 按遊戲與卡池增量分頁、去重、保留已從官方頁面消失的舊記錄。
+- 原神官方回應缺少 `item_id` 時，會用隨程式附帶且固定版本的離線索引補齊；舊封存會在保留備份後自動修復。
 - 總抽數、高稀有度數量、平均出金、每個共享保底卡池的目前進度。
 - 月份分布、最近出金、搜尋與稀有度篩選。
 - UIGF v4.x 匯入；可將完整檔案、目前遊戲或目前帳號匯出為 UIGF v4.2；CSV 維持完整匯出。
@@ -36,6 +37,8 @@
 
 執行期間會在 `local/data/logs/service.jsonl` 寫入可輪替的診斷記錄，最多約 10 MiB。介面頁尾可按「下載診斷記錄」；內容不含 AuthKey、完整網址、請求內容或完整 UID，每次錯誤也會顯示可對照的診斷編號。
 
+原神離線道具索引位於 `local/metadata/genshin-item-map.json`，不會在執行時向第三方伺服器查詢。修復既有空白 `item_id` 前，原始 `archive.json` 會複製到 `local/data/backups/`；若遇到比程式更新且尚未收錄的新項目，既有資料仍可瀏覽，但 UIGF 匯出會明確要求先更新工具，不會產生偽造 ID。
+
 ## 匯入與備份
 
 - 「匯入 UIGF」會按 `(遊戲, UID, 記錄 ID)` 合併，不會用新檔覆蓋舊記錄。
@@ -58,6 +61,7 @@
 - `desktop/`：Windows WinForms／WebView2 桌面宿主、圖示與建置腳本。
 - `standalone/`：可由本機服務載入的靜態入口。
 - `local/`：PowerShell 5.1+ 快取掃描、官方 API 同步與本機 HTTP 服務。
+- `local/metadata/`：固定版本的原神名稱／道具 ID 索引與授權聲明。
 - `release/app/`：完成建置的離線前端。
 - `tests/`：成品渲染、安全與發行檔測試。
 
@@ -68,6 +72,7 @@
 - [UIGF v4.2 官方規格](https://uigf.org/en/standards/uigf.html)：三款遊戲、多帳號與欄位格式。
 - [Starward 抽卡核心](https://github.com/Scighost/Starward/tree/main/src/Starward.Core/Gacha)：現行 endpoint、卡池類型、分頁與區服處理參考。
 - [HoYo.Gacha](https://github.com/lgou2w/HoYo.Gacha)：三遊戲本機 Chromium 快取擷取流程參考。
+- [HoYo.Gacha metadata updater](https://hoyo-gacha-v1.lgou2w.com/GachaMetadata/v2/index.json)：原神離線名稱／ID 索引來源；發行包固定 SHA-1 並附 MIT 授權聲明。
 - [HoYo.Gacha DiskCache 文件](https://github.com/lgou2w/HoYo.Gacha/blob/main/docs/DiskCache.md)：Chromium blockfile 快取格式參考。
 
 星塵檔案是非官方社群工具，與米哈遊、HoYoverse 或 Cognosphere 無關。遊戲名稱與相關商標屬其權利人；本專案不附帶遊戲圖片或官方素材。

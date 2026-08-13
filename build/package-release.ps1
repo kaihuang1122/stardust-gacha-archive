@@ -58,6 +58,9 @@ $requiredRuntime = @(
     "WebView2Loader.dll",
     "WebView2-LICENSE.txt",
     "local\StarDustArchive.ps1",
+    "local\metadata\genshin-item-map.json",
+    "local\metadata\HoYo.Gacha-LICENSE-MIT.txt",
+    "THIRD-PARTY-NOTICES.md",
     "release\app\index.html"
 )
 foreach ($relativePath in $requiredRuntime) {
@@ -72,7 +75,7 @@ if (Test-Path -LiteralPath (Join-Path $desktopBin "local\data")) {
 $windowsRoot = Join-Path $windowsStage $appName
 New-Item -ItemType Directory -Path $windowsRoot -Force | Out-Null
 Copy-Item -Path (Join-Path $desktopBin "*") -Destination $windowsRoot -Recurse -Force
-foreach ($rootFile in @("LICENSE", "README.md", $startName, $stopName)) {
+foreach ($rootFile in @("LICENSE", "README.md", "THIRD-PARTY-NOTICES.md", $startName, $stopName)) {
     Copy-Item -LiteralPath (Join-Path $projectRoot $rootFile) -Destination $windowsRoot -Force
 }
 
@@ -96,6 +99,7 @@ New-Item -ItemType Directory -Path $localSource -Force | Out-Null
 foreach ($file in @("StarDustArchive.ps1", $startName)) {
     Copy-Item -LiteralPath (Join-Path $projectRoot ("local\" + $file)) -Destination $localSource -Force
 }
+Copy-Item -LiteralPath (Join-Path $projectRoot "local\metadata") -Destination $localSource -Recurse -Force
 
 $openAiSource = Join-Path $sourceRoot ".openai"
 New-Item -ItemType Directory -Path $openAiSource -Force | Out-Null
@@ -112,6 +116,7 @@ $rootSourceFiles = @(
     "pnpm-lock.yaml",
     "postcss.config.mjs",
     "README.md",
+    "THIRD-PARTY-NOTICES.md",
     "tsconfig.json",
     "vite.config.ts",
     "vite.local.config.ts",

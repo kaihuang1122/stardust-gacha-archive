@@ -58,6 +58,20 @@ test("offers a separate automatic sync action for each game", async () => {
   assert.doesNotMatch(component, /自動尋找可用遊戲/);
 });
 
+test("keeps service health separate from archive parsing and reports safe client diagnostics", async () => {
+  const component = await readFile(
+    new URL("../app/components/GachaArchive.tsx", import.meta.url),
+    "utf8",
+  );
+
+  assert.match(component, /Promise\.allSettled/);
+  assert.match(component, /setStatus\(\{ \.\.\.statusResult\.value, available: true \}\)/);
+  assert.match(component, /本機服務已連線，但檔案未載入/);
+  assert.match(component, /\/api\/diagnostics\/client-error/);
+  assert.match(component, /CLIENT_ERROR_MESSAGE_LIMIT = 240/);
+  assert.match(component, /added > 0 \? `\$\{name\} \+\$\{added\}` : `\$\{name\}已是最新`/);
+});
+
 test("provides a game-qualified account selector for the whole dashboard", async () => {
   const component = await readFile(
     new URL("../app/components/GachaArchive.tsx", import.meta.url),

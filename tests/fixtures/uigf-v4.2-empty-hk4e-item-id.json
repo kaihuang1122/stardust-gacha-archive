@@ -1,0 +1,70 @@
+{
+  "info": {
+    "export_timestamp": "1785772800",
+    "export_app": "星塵檔案舊版修復測試",
+    "export_app_version": "1.1.0",
+    "version": "v4.2"
+  },
+  "hk4e": [
+    {
+      "uid": "900000001",
+      "timezone": 8,
+      "lang": "zh-tw",
+      "list": [
+        {
+          "uigf_gacha_type": "301",
+          "gacha_type": "301",
+          "item_id": "",
+          "count": "1",
+          "time": "2026-08-01 12:00:00",
+          "name": "芙寧娜",
+          "item_type": "角色",
+          "rank_type": "5",
+          "id": "1736000000000020001"
+        },
+        {
+          "uigf_gacha_type": "301",
+          "gacha_type": "301",
+          "count": "1",
+          "time": "2026-08-01 12:00:01",
+          "name": "彈弓",
+          "item_type": "武器",
+          "rank_type": "3",
+          "id": "1736000000000020002"
+        },
+        {
+          "uigf_gacha_type": "301",
+          "gacha_type": "301",
+          "item_id": "",
+          "count": "1",
+          "time": "2026-08-01 12:00:02",
+          "name": "回歸測試未知新物品",
+          "item_type": "武器",
+          "rank_type": "4",
+          "id": "1736000000000020003"
+        }
+      ]
+    }
+  ],
+  "hkrpg": [
+    {
+      "uid": "800000001",
+      "timezone": 8,
+      "lang": "zh-tw",
+      "list": [
+        {
+          "gacha_id": "test-11",
+          "gacha_type": "11",
+          "item_id": "1308",
+          "count": "1",
+          "time": "2026-08-02 12:00:00",
+          "name": "其他遊戲哨兵記錄",
+          "item_type": "角色",
+          "rank_type": "5",
+          "id": "1736000000000021001"
+        }
+      ]
+    }
+  ],
+  "nap": []
+}

@@ -41,6 +41,7 @@ import "./gacha-archive.css";
 
 const GAME_ORDER: GameKey[] = ["hk4e", "hkrpg", "nap"];
 const LOCAL_CACHE_KEY = "stardust-archive-uigf-v4";
+const CLIENT_ERROR_MESSAGE_LIMIT = 240;
 
 type RankFilter = "all" | "high" | "mid";
 type UigfExportTarget = "all" | "game" | "account";
@@ -77,6 +78,42 @@ function downloadText(filename: string, content: string, type: string) {
   anchor.click();
   anchor.remove();
   window.setTimeout(() => URL.revokeObjectURL(url), 0);
+}
+
+function safeClientErrorMessage(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  return message
+    .replace(/https?:\/\/\S+/gi, "[網址已隱藏]")
+    .replace(/authkey\s*[=:]\s*[^\s&]+/gi, "authkey=[已隱藏]")
+    .replace(/\b\d{8,19}\b/g, "[識別碼已隱藏]")
+    .slice(0, CLIENT_ERROR_MESSAGE_LIMIT);
+}
+
+function reportClientError(code: string, error: unknown, context: string): void {
+  const payload = {
+    code: code.replace(/[^a-z0-9._-]/gi, "_").slice(0, 64) || "client.error",
+    message: safeClientErrorMessage(error),
+    context: context.replace(/[^a-z0-9._-]/gi, "_").slice(0, 64),
+  };
+  void fetch("/api/diagnostics/client-error", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+    keepalive: true,
+  }).catch(() => {
+    // Diagnostics must never mask the original UI error.
+  });
+}
+
+async function fetchServiceArchive(context: string): Promise<ArchiveState> {
+  try {
+    const response = await fetch("/api/archive", { cache: "no-store" });
+    if (!response.ok) throw new Error(`本機抽卡檔案回應異常（HTTP ${response.status}）`);
+    return archiveFromUigf(await response.json(), "service");
+  } catch (error) {
+    reportClientError("archive.load_failed", error, context);
+    throw error;
+  }
 }
 
 function formatRelativeTime(value: string | null): string {
@@ -167,6 +204,7 @@ export default function GachaArchive() {
   const [syncing, setSyncing] = useState(false);
   const [syncingGame, setSyncingGame] = useState<GameKey | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [archiveLoadError, setArchiveLoadError] = useState<string | null>(null);
   const desktopHost = useSyncExternalStore(
     subscribeDesktopHost,
     getDesktopHostSnapshot,
@@ -187,22 +225,30 @@ export default function GachaArchive() {
         }
       }
 
-      try {
-        const [archiveResponse, statusResponse] = await Promise.all([
-          fetch("/api/archive", { cache: "no-store" }),
-          fetch("/api/status", { cache: "no-store" }),
-        ]);
-        if (!archiveResponse.ok || !statusResponse.ok) throw new Error("service unavailable");
-        const [archiveJson, statusJson] = await Promise.all([
-          archiveResponse.json(),
-          statusResponse.json(),
-        ]);
-        if (cancelled) return;
-        setStatus({ available: true, ...statusJson });
-        const serviceArchive = archiveFromUigf(archiveJson, "service");
-        setArchive(serviceArchive);
-      } catch {
-        if (!cancelled) setStatus({ available: false });
+      const statusRequest = fetch("/api/status", { cache: "no-store" }).then(async (response) => {
+        if (!response.ok) throw new Error(`status HTTP ${response.status}`);
+        return response.json() as Promise<Omit<ServiceStatus, "available">>;
+      });
+      const archiveRequest = fetchServiceArchive("hydrate");
+      const [statusResult, archiveResult] = await Promise.allSettled([
+        statusRequest,
+        archiveRequest,
+      ]);
+      if (cancelled) return;
+
+      const serviceAvailable = statusResult.status === "fulfilled";
+      if (serviceAvailable) {
+        setStatus({ ...statusResult.value, available: true });
+      } else {
+        setStatus({ available: false });
+      }
+
+      if (archiveResult.status === "fulfilled") {
+        setArchive(archiveResult.value);
+        setArchiveLoadError(null);
+      } else if (serviceAvailable) {
+        setArchiveLoadError("抽卡檔案暫時無法載入；已保留目前畫面並寫入診斷日誌。");
+        setToast("本機服務已連線，但抽卡檔案暫時無法載入");
       }
     };
     hydrate();
@@ -343,10 +389,9 @@ export default function GachaArchive() {
           const error = await response.json().catch(() => ({}));
           throw new Error(error.error?.message ?? error.message ?? "本機服務無法匯入這份檔案");
         }
-        const refreshed = await fetch("/api/archive", { cache: "no-store" });
-        if (!refreshed.ok) throw new Error("匯入完成，但暫時無法重新載入本機檔案");
-        const next = archiveFromUigf(await refreshed.json(), "service");
+        const next = await fetchServiceArchive("import_refresh");
         setArchive(next);
+        setArchiveLoadError(null);
       } else {
         const incoming = archiveFromUigf(normalized, "import");
         const base = archive.source === "demo" ? { ...incoming, records: [], accounts: [] } : archive;
@@ -393,10 +438,9 @@ export default function GachaArchive() {
         const diagnostic = json.diagnosticId ? `（診斷編號 ${json.diagnosticId}）` : "";
         throw new Error(`${message}${diagnostic}`);
       }
-      const refreshed = await fetch("/api/archive", { cache: "no-store" });
-      if (!refreshed.ok) throw new Error("同步完成，但暫時無法重新載入本機檔案");
-      const next = archiveFromUigf(await refreshed.json(), "service");
+      const next = await fetchServiceArchive("sync_refresh");
       setArchive(next);
+      setArchiveLoadError(null);
       setStatus((current) => ({
         ...current,
         available: true,
@@ -407,7 +451,10 @@ export default function GachaArchive() {
       const resultSummary = Array.isArray(json.results)
         ? json.results.map((result: { game: GameKey; status?: string; added?: number }) => {
             const name = GAME_META[result.game]?.name ?? result.game;
-            if (result.status === "synced") return `${name} +${result.added ?? 0}`;
+            if (result.status === "synced") {
+              const added = result.added ?? 0;
+              return added > 0 ? `${name} +${added}` : `${name}已是最新`;
+            }
             if (result.status === "not_found") return `${name}略過`;
             return `${name}未完成`;
           }).join("、")
@@ -435,11 +482,6 @@ export default function GachaArchive() {
     }
     if (!archive.records.length) {
       setToast("目前沒有可匯出的抽卡記錄");
-      return;
-    }
-
-    if (target === "all" && status.available && archive.source === "service") {
-      window.location.assign("/api/export/uigf");
       return;
     }
 
@@ -471,9 +513,25 @@ export default function GachaArchive() {
       setToast("目前範圍沒有可匯出的抽卡記錄");
       return;
     }
+
+    let serialized: string;
+    try {
+      serialized = JSON.stringify(toUigf(scopedArchive), null, 2);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "資料不完整，無法匯出 UIGF";
+      setToast(message);
+      if (status.available) reportClientError("export.validation_failed", error, target);
+      return;
+    }
+
+    if (target === "all" && status.available && archive.source === "service") {
+      window.location.assign("/api/export/uigf");
+      return;
+    }
+
     downloadText(
       `星塵檔案-UIGF-v4.2${filenameScope}-${new Date().toISOString().slice(0, 10)}.json`,
-      JSON.stringify(toUigf(scopedArchive), null, 2),
+      serialized,
       "application/json;charset=utf-8",
     );
     setToast(`已匯出 ${scopeLabel} 的 UIGF`);
@@ -645,6 +703,17 @@ export default function GachaArchive() {
             <p>匯入 UIGF，或在本機完整版按「同步記錄」，就會換成你的真實檔案。</p>
           </div>
           <button onClick={() => setSyncOpen(true)}>開始整理</button>
+        </aside>
+      )}
+
+      {archiveLoadError && (
+        <aside className="demo-notice" role="alert">
+          <span className="demo-notice__mark" aria-hidden="true">!</span>
+          <div>
+            <strong>本機服務已連線，但檔案未載入</strong>
+            <p>{archiveLoadError}</p>
+          </div>
+          {status.available && <button onClick={downloadDiagnostics}>下載診斷日誌</button>}
         </aside>
       )}
 

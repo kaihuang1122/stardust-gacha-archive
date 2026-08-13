@@ -105,6 +105,31 @@ test("strictly parses and round-trips all three UIGF games", () => {
   assert.equal(exported.hkrpg?.[0].list[0].gacha_id, "test-11");
 });
 
+test("loads legacy service records with an empty Genshin item_id but keeps UIGF boundaries strict", () => {
+  const legacyServiceArchive = clone(fixture());
+  legacyServiceArchive.hk4e[0].list[0].item_id = "";
+
+  assert.throws(
+    () => parseUigf(legacyServiceArchive),
+    /hk4e\[0\]\.list\[0\]\.item_id.*必須是非空字串/,
+  );
+  assert.throws(
+    () => archiveFromUigf(legacyServiceArchive, "import"),
+    /item_id.*必須是非空字串/,
+  );
+
+  const archive = archiveFromUigf(legacyServiceArchive, "service");
+  const genshin = archive.records.find((record) => record.game === "hk4e");
+  assert.ok(genshin);
+  assert.equal(genshin.itemId, "");
+  assert.equal(archive.records.length, 3);
+  assert.equal(archive.accounts.length, 3);
+  assert.throws(
+    () => toUigf(archive),
+    /原神記錄 .* 尚未補齊 item_id，無法匯出有效 UIGF/,
+  );
+});
+
 test("normalizes legacy Genshin pool 400 and merges duplicate account blocks", () => {
   const input = fixture();
   input.hk4e[0].list[0].gacha_type = "400";

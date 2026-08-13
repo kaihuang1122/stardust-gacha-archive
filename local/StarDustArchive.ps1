@@ -9,7 +9,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = "Stop"
 
 $script:ServiceName = "StarDustArchive"
-$script:ServiceVersion = "1.1.0"
+$script:ServiceVersion = "1.1.1"
 $script:UigfVersion = "v4.2"
 $script:BindAddress = "127.0.0.1"
 $script:Port = 27183
@@ -19,6 +19,7 @@ $script:Running = $true
 $script:MaxArchiveBytes = 100MB
 $script:MaxImportBytes = 100MB
 $script:MaxSyncBodyBytes = 64KB
+$script:MaxClientDiagnosticBytes = 8KB
 $script:Utf8NoBom = New-Object System.Text.UTF8Encoding -ArgumentList $false
 $script:Utf8WithBom = New-Object System.Text.UTF8Encoding -ArgumentList $true
 
@@ -27,6 +28,7 @@ $script:ProjectRoot = [IO.Path]::GetFullPath((Join-Path $script:ScriptRoot "..")
 $script:StaticRoot = [IO.Path]::GetFullPath((Join-Path $script:ProjectRoot "release\app"))
 $script:DataRoot = [IO.Path]::GetFullPath((Join-Path $script:ScriptRoot "data"))
 $script:ArchivePath = [IO.Path]::GetFullPath((Join-Path $script:DataRoot "archive.json"))
+$script:GenshinItemMapPath = [IO.Path]::GetFullPath((Join-Path $script:ScriptRoot "metadata\genshin-item-map.json"))
 $script:LogRoot = [IO.Path]::GetFullPath((Join-Path $script:DataRoot "logs"))
 $script:LogPath = [IO.Path]::GetFullPath((Join-Path $script:LogRoot "service.jsonl"))
 $script:MaxLogBytes = 2MB
@@ -38,6 +40,9 @@ $script:LastSyncAt = $null
 $script:LastErrorCode = ""
 $script:LastDiagnosticId = ""
 $script:SessionId = [Guid]::NewGuid().ToString("N").Substring(0, 12)
+$script:GenshinItemMap = $null
+$script:RepairWarningLogged = $false
+$script:ArchiveStatisticsCache = $null
 
 function New-DiagnosticId {
     return [Guid]::NewGuid().ToString("N").Substring(0, 12)
@@ -270,6 +275,132 @@ function ConvertTo-NormalizedLanguage {
         return "zh-tw"
     }
     return $value
+}
+
+function ConvertTo-GenshinNameKey {
+    param($Name)
+
+    $value = [string]$Name
+    if ([string]::IsNullOrWhiteSpace($value)) { return "" }
+    $value = $value.Normalize([Text.NormalizationForm]::FormKC).Trim().ToLowerInvariant()
+    return [regex]::Replace($value, '\s+', ' ')
+}
+
+function Get-GenshinItemMap {
+    if ($null -ne $script:GenshinItemMap) {
+        return $script:GenshinItemMap
+    }
+
+    if (-not (Test-Path -LiteralPath $script:GenshinItemMapPath -PathType Leaf)) {
+        Throw-PublicError -Status 500 -Code "item_metadata_missing" -Message "原神道具索引遺失，請重新解壓縮完整發行包。"
+    }
+    $file = Get-Item -LiteralPath $script:GenshinItemMapPath
+    if (($file.Length -le 0) -or ($file.Length -gt 2MB)) {
+        Throw-PublicError -Status 500 -Code "item_metadata_invalid" -Message "原神道具索引已損壞，請重新解壓縮完整發行包。"
+    }
+
+    try {
+        $strictUtf8 = New-Object Text.UTF8Encoding -ArgumentList $false, $true
+        $document = $strictUtf8.GetString([IO.File]::ReadAllBytes($script:GenshinItemMapPath)) | ConvertFrom-Json
+        if ([int](Get-ObjectValue -Object $document -Name "schemaVersion" -Default 0) -ne 1) {
+            throw "Unsupported metadata schema."
+        }
+
+        $map = @{}
+        foreach ($entry in @((Get-ObjectValue -Object $document -Name "items" -Default @()))) {
+            if (($null -eq $entry) -or (@($entry).Count -lt 2)) { throw "Invalid metadata item." }
+            $itemId = [string]$entry[0]
+            if ($itemId -notmatch '^[0-9]+$') { throw "Invalid metadata item id." }
+            foreach ($name in @($entry[1])) {
+                $key = ConvertTo-GenshinNameKey -Name $name
+                if ([string]::IsNullOrWhiteSpace($key)) { continue }
+                if ($map.ContainsKey($key) -and (-not [string]::Equals([string]$map[$key], $itemId, [StringComparison]::Ordinal))) {
+                    throw "Ambiguous metadata item name."
+                }
+                $map[$key] = $itemId
+            }
+        }
+        if ($map.Count -lt 300) { throw "Metadata item count is unexpectedly small." }
+        $script:GenshinItemMap = $map
+    } catch {
+        $public = Get-PublicErrorInfo -ErrorRecord $_
+        if ($public.Code -ne "internal_error") { throw }
+        Throw-PublicError -Status 500 -Code "item_metadata_invalid" -Message "原神道具索引無法讀取，請重新解壓縮完整發行包。"
+    }
+    return $script:GenshinItemMap
+}
+
+function Get-GenshinItemId {
+    param([Parameter(Mandatory = $true)][string]$Name)
+
+    $key = ConvertTo-GenshinNameKey -Name $Name
+    if (-not [string]::IsNullOrWhiteSpace($key)) {
+        $map = Get-GenshinItemMap
+        if ($map.ContainsKey($key)) {
+            return [string]$map[$key]
+        }
+    }
+    Throw-PublicError -Status 409 -Code "unresolved_item_id" -Message "這筆原神紀錄尚未收錄於離線道具索引；請更新星塵檔案後再同步。"
+}
+
+function Set-RecordItemId {
+    param(
+        [Parameter(Mandatory = $true)]$Record,
+        [Parameter(Mandatory = $true)][string]$ItemId
+    )
+
+    if ($Record -is [System.Collections.IDictionary]) {
+        $Record["item_id"] = $ItemId
+        return
+    }
+    $property = $Record.PSObject.Properties | Where-Object { $_.Name -ieq "item_id" } | Select-Object -First 1
+    if ($null -eq $property) {
+        $Record | Add-Member -MemberType NoteProperty -Name "item_id" -Value $ItemId
+    } else {
+        $property.Value = $ItemId
+    }
+}
+
+function Repair-GenshinItemIds {
+    param([Parameter(Mandatory = $true)]$Archive)
+
+    $repaired = 0
+    $unresolved = 0
+    foreach ($account in @((Get-ObjectValue -Object $Archive -Name "hk4e" -Default @()))) {
+        foreach ($record in @((Get-ObjectValue -Object $account -Name "list" -Default @()))) {
+            $itemId = [string](Get-ObjectValue -Object $record -Name "item_id" -Default "")
+            if (-not [string]::IsNullOrWhiteSpace($itemId)) { continue }
+            try {
+                $name = [string](Get-ObjectValue -Object $record -Name "name" -Default (Get-ObjectValue -Object $record -Name "item_name" -Default ""))
+                Set-RecordItemId -Record $record -ItemId (Get-GenshinItemId -Name $name)
+                $repaired++
+            } catch {
+                $public = Get-PublicErrorInfo -ErrorRecord $_
+                if ($public.Code -ne "unresolved_item_id") { throw }
+                $unresolved++
+            }
+        }
+    }
+    return [pscustomobject][ordered]@{
+        Archive = $Archive
+        Repaired = $repaired
+        Unresolved = $unresolved
+    }
+}
+
+function Assert-ArchiveExportable {
+    param([Parameter(Mandatory = $true)]$Archive)
+
+    foreach ($game in @("hk4e", "hkrpg", "nap")) {
+        foreach ($account in @((Get-ObjectValue -Object $Archive -Name $game -Default @()))) {
+            foreach ($record in @((Get-ObjectValue -Object $account -Name "list" -Default @()))) {
+                $itemId = [string](Get-ObjectValue -Object $record -Name "item_id" -Default "")
+                if ([string]::IsNullOrWhiteSpace($itemId)) {
+                    Throw-PublicError -Status 409 -Code "incomplete_item_metadata" -Message "部分紀錄尚未補齊 UIGF 道具 ID；請更新星塵檔案並重新開啟後再匯出。"
+                }
+            }
+        }
+    }
 }
 
 function New-EmptyArchive {
@@ -554,6 +685,28 @@ function Get-ArchiveStatistics {
     }
 }
 
+function Update-ArchiveStatisticsCache {
+    param([Parameter(Mandatory = $true)]$Archive)
+
+    # The service handles requests serially. Refreshing this snapshot only after
+    # a successful read or atomic save keeps /api/status consistent with the
+    # archive visible to the rest of the API without re-normalizing every record.
+    $script:ArchiveStatisticsCache = Get-ArchiveStatistics -Archive $Archive
+    return $script:ArchiveStatisticsCache
+}
+
+function Get-ArchiveStatusStatistics {
+    if ($null -eq $script:ArchiveStatisticsCache) {
+        # Start-StarDustArchiveService initializes the store before listening,
+        # so this is only a defensive fallback for direct/test invocation.
+        $archive = Read-Archive
+        if ($null -eq $script:ArchiveStatisticsCache) {
+            [void](Update-ArchiveStatisticsCache -Archive $archive)
+        }
+    }
+    return $script:ArchiveStatisticsCache
+}
+
 function Save-Archive {
     param([Parameter(Mandatory = $true)]$Archive)
 
@@ -589,6 +742,31 @@ function Save-Archive {
             Remove-Item -LiteralPath $temporaryPath -Force
         }
     }
+
+    # Do not publish new statistics until the atomic archive write succeeded.
+    [void](Update-ArchiveStatisticsCache -Archive $Archive)
+}
+
+function New-ArchiveRepairBackup {
+    if (-not (Test-Path -LiteralPath $script:ArchivePath -PathType Leaf)) { return "" }
+
+    $backupRoot = [IO.Path]::GetFullPath((Join-Path $script:DataRoot "backups"))
+    $dataBoundary = $script:DataRoot.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    if (-not $backupRoot.StartsWith($dataBoundary, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Unsafe archive backup path."
+    }
+    if (-not (Test-Path -LiteralPath $backupRoot -PathType Container)) {
+        [void](New-Item -ItemType Directory -Path $backupRoot -Force)
+    }
+
+    $fileName = "archive.before-item-id-repair-{0}-{1}.json" -f [DateTime]::UtcNow.ToString("yyyyMMdd-HHmmss"), [Guid]::NewGuid().ToString("N").Substring(0, 8)
+    $backupPath = [IO.Path]::GetFullPath((Join-Path $backupRoot $fileName))
+    $backupBoundary = $backupRoot.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+    if (-not $backupPath.StartsWith($backupBoundary, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Unsafe archive backup file path."
+    }
+    Copy-Item -LiteralPath $script:ArchivePath -Destination $backupPath
+    return $backupPath
 }
 
 function Read-Archive {
@@ -609,7 +787,24 @@ function Read-Archive {
     } catch {
         Throw-PublicError -Status 500 -Code "archive_corrupt" -Message "本機 archive.json 無法讀取；請先備份檔案後再修復或更換。"
     }
-    return ConvertTo-NormalizedArchive -Document $document
+    $archive = ConvertTo-NormalizedArchive -Document $document
+    $repair = Repair-GenshinItemIds -Archive $archive
+    if ([int]$repair.Repaired -gt 0) {
+        [void](New-ArchiveRepairBackup)
+        Save-Archive -Archive $repair.Archive
+        Write-RunLog -Level Info -Event "archive.item_ids.repaired" -Details ([ordered]@{
+            repaired = [int]$repair.Repaired
+            unresolved = [int]$repair.Unresolved
+        })
+    }
+    if (([int]$repair.Unresolved -gt 0) -and (-not $script:RepairWarningLogged)) {
+        $script:RepairWarningLogged = $true
+        Write-RunLog -Level Warning -Event "archive.item_ids.incomplete" -Code "incomplete_item_metadata" -Details ([ordered]@{
+            unresolved = [int]$repair.Unresolved
+        })
+    }
+    [void](Update-ArchiveStatisticsCache -Archive $repair.Archive)
+    return $repair.Archive
 }
 
 function Initialize-ArchiveStore {
@@ -1370,6 +1565,11 @@ function New-GachaPageUri {
     foreach ($key in $Captured.Query.Keys) {
         $query[[string]$key] = [string]$Captured.Query[$key]
     }
+    if ($Captured.Game -eq "hk4e") {
+        # Genshin omits item_id. Request one of the four languages included in
+        # the bundled offline index so every new response can be made UIGF-valid.
+        $query["lang"] = if ($Captured.Uri.DnsSafeHost.EndsWith(".mihoyo.com", [StringComparison]::OrdinalIgnoreCase)) { "zh-cn" } else { "zh-tw" }
+    }
     # The official API uses end_id as its cursor.  Keep page at 1 so the cursor
     # cannot skip a page when the upstream list changes during a long sync.
     $query["page"] = "1"
@@ -1501,6 +1701,9 @@ function Convert-ApiItemToRecord {
         gacha_type = $apiGachaType
         uigf_gacha_type = $uigfGachaType
         gacha_id = [string](Get-ObjectValue -Object $Item -Name "gacha_id" -Default "")
+    }
+    if (($Game -eq "hk4e") -and [string]::IsNullOrWhiteSpace([string]$record.item_id)) {
+        $record.item_id = Get-GenshinItemId -Name ([string]$record.name)
     }
     return ConvertTo-StandardRecord -Record $record -Game $Game -FallbackGachaType $PoolType
 }
@@ -2085,6 +2288,12 @@ function Sync-OneGame {
     $known = @{}
     foreach ($account in @($BaseArchive.$game)) {
         foreach ($record in @($account.list)) {
+            if (($game -eq "hk4e") -and
+                [string]::IsNullOrWhiteSpace([string](Get-ObjectValue -Object $record -Name "item_id" -Default ""))) {
+                # Re-fetch unresolved legacy records in the forced supported
+                # language so a later sync can repair archives from any locale.
+                continue
+            }
             $known["$game|$([string]$account.uid)|$([string]$record.id)"] = $true
         }
     }
@@ -2173,11 +2382,15 @@ function Sync-OneGame {
     $incoming = New-EmptyArchive
     $accounts = New-Object System.Collections.ArrayList
     $timezone = Get-RegionTimezone -Region ([string]$Captured.Region)
+    $archiveLanguage = [string]$Captured.Lang
+    if ($game -eq "hk4e") {
+        $archiveLanguage = if ($Captured.Uri.DnsSafeHost.EndsWith(".mihoyo.com", [StringComparison]::OrdinalIgnoreCase)) { "zh-cn" } else { "zh-tw" }
+    }
     foreach ($uid in @($accountLists.Keys | Sort-Object)) {
         [void]$accounts.Add([pscustomobject][ordered]@{
             uid = [string]$uid
             timezone = $timezone
-            lang = [string]$Captured.Lang
+            lang = $archiveLanguage
             list = @(Sort-RecordList -Records @($accountLists[$uid].ToArray()))
         })
     }
@@ -2332,7 +2545,6 @@ function Handle-ApiRequest {
     )
 
     if (($Method -eq "GET") -and ($Path -eq "/api/status")) {
-        $archive = Read-Archive
         Write-JsonResponse -Context $Context -Value ([pscustomobject][ordered]@{
             ok = $true
             service = $script:ServiceName
@@ -2355,7 +2567,7 @@ function Handle-ApiRequest {
                     }
                 }
             }
-            archive = Get-ArchiveStatistics -Archive $archive
+            archive = Get-ArchiveStatusStatistics
         })
         return
     }
@@ -2372,11 +2584,33 @@ function Handle-ApiRequest {
         return
     }
 
+    if (($Method -eq "POST") -and ($Path -eq "/api/diagnostics/client-error")) {
+        Test-RequestOrigin -Request $Context.Request
+        $body = Read-RequestJson -Request $Context.Request -MaximumBytes $script:MaxClientDiagnosticBytes
+        $code = [string](Get-ObjectValue -Object $body -Name "code" -Default "client_error")
+        if ($code -notmatch '^[a-z0-9_.-]{1,64}$') { $code = "client_error" }
+        $message = [string](Get-ObjectValue -Object $body -Name "message" -Default "WebView client error")
+        $clientContext = [string](Get-ObjectValue -Object $body -Name "context" -Default "ui")
+        Write-RunLog -Level Warning -Event "client.error" -DiagnosticId ([string]$Context.DiagnosticId) -Code $code -Message $message -Details ([ordered]@{
+            context = $clientContext
+        })
+        Write-JsonResponse -Context $Context -Value ([pscustomobject][ordered]@{
+            ok = $true
+            diagnosticId = [string]$Context.DiagnosticId
+        })
+        return
+    }
+
     if (($Method -eq "POST") -and ($Path -eq "/api/import")) {
         Test-RequestOrigin -Request $Context.Request
         $body = Read-RequestJson -Request $Context.Request -MaximumBytes $script:MaxImportBytes
         $document = Get-ImportDocument -Body $body
         $incoming = ConvertTo-NormalizedArchive -Document $document
+        $incomingRepair = Repair-GenshinItemIds -Archive $incoming
+        if ([int]$incomingRepair.Unresolved -gt 0) {
+            Throw-PublicError -Status 409 -Code "unresolved_item_id" -Message "匯入檔含有尚未收錄於離線索引的原神項目；請先更新星塵檔案。"
+        }
+        $incoming = $incomingRepair.Archive
         $base = Read-Archive
         $merge = Merge-UigfArchives -Base $base -Incoming $incoming
         Save-Archive -Archive $merge.Archive
@@ -2416,6 +2650,7 @@ function Handle-ApiRequest {
 
     if (($Method -eq "GET") -and ($Path -eq "/api/export/uigf")) {
         $archive = Read-Archive
+        Assert-ArchiveExportable -Archive $archive
         $archive.info.export_timestamp = [string](Get-UnixTimestamp)
         $archive.info.export_app = $script:ServiceName
         $archive.info.export_app_version = $script:ServiceVersion

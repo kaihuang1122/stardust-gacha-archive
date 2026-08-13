@@ -21,7 +21,7 @@ namespace StarDustArchive.Desktop
         private const string ServiceOrigin = "http://127.0.0.1:27183";
         private const string StatusUrl = ServiceOrigin + "/api/status";
         private const string ShutdownUrl = ServiceOrigin + "/api/shutdown";
-        private const string ServiceVersion = "1.1.0";
+        private const string ServiceVersion = "1.1.1";
         private const string WebView2DownloadUrl = "https://developer.microsoft.com/microsoft-edge/webview2/";
 
         private readonly string applicationRoot;
@@ -63,7 +63,9 @@ namespace StarDustArchive.Desktop
             HttpClientHandler httpHandler = new HttpClientHandler();
             httpHandler.UseProxy = false;
             httpClient = new HttpClient(httpHandler);
-            httpClient.Timeout = TimeSpan.FromSeconds(2);
+            // A first launch may need to validate and repair a sizeable legacy
+            // archive before the service can answer its startup handshake.
+            httpClient.Timeout = TimeSpan.FromSeconds(30);
 
             BuildWindow();
             Shown += MainFormShown;
@@ -394,7 +396,9 @@ namespace StarDustArchive.Desktop
 
         private async Task WaitForServiceAsync(CancellationToken token)
         {
-            DateTime deadline = DateTime.UtcNow.AddSeconds(18);
+            // The first v1.1.1 launch can repair a large legacy Genshin archive
+            // and write a safety backup before the listener starts.
+            DateTime deadline = DateTime.UtcNow.AddSeconds(60);
             while (DateTime.UtcNow < deadline)
             {
                 token.ThrowIfCancellationRequested();
