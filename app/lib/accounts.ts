@@ -14,6 +14,17 @@ export function maskUid(uid: string): string {
   return `${value.slice(0, 3)}•••${value.slice(-2)}`;
 }
 
+const UID_HIDDEN_KEY = "stardust-archive-hide-uid";
+
+/** Whether the page masks every UID, for a screenshot or a stream. */
+export function loadUidHidden(): boolean {
+  return localStorage.getItem(UID_HIDDEN_KEY) === "yes";
+}
+
+export function saveUidHidden(hidden: boolean): void {
+  localStorage.setItem(UID_HIDDEN_KEY, hidden ? "yes" : "no");
+}
+
 export function normalizeAccountFilter(
   filter: AccountFilter,
   accounts: AccountInfo[],

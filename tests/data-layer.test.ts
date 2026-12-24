@@ -6,8 +6,10 @@ import {
   getAccountKey,
   getScopedAccounts,
   getScopedRecords,
+  loadUidHidden,
   maskUid,
   normalizeAccountFilter,
+  saveUidHidden,
 } from "../app/lib/accounts";
 import { scopeArchiveForUigf } from "../app/lib/export-scope";
 import { getItemLabel, setItemIndex, type ItemIndex } from "../app/lib/items";
@@ -222,12 +224,26 @@ test("waits for the service to hear from GitHub, but not more often than needed"
   }
 });
 
-test("remembers whether to look for updates", () => {
+function replaceStorage(): Map<string, string> {
   const store = new Map<string, string>();
   Object.defineProperty(globalThis, "localStorage", {
     configurable: true,
     value: { getItem: (key: string) => store.get(key) ?? null, setItem: (key: string, value: string) => store.set(key, value) },
   });
+  return store;
+}
+
+test("shows UIDs until the player hides them, and remembers it", () => {
+  replaceStorage();
+  assert.equal(loadUidHidden(), false);
+  saveUidHidden(true);
+  assert.equal(loadUidHidden(), true);
+  saveUidHidden(false);
+  assert.equal(loadUidHidden(), false);
+});
+
+test("remembers whether to look for updates", () => {
+  const store = replaceStorage();
   assert.deepEqual(loadUpdateSettings(), { automatic: true, skippedVersion: "" });
   saveUpdateSettings({ automatic: false, skippedVersion: "1.4.0" });
   assert.deepEqual(loadUpdateSettings(), { automatic: false, skippedVersion: "1.4.0" });

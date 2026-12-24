@@ -17,8 +17,10 @@ import {
   getAccountKey,
   getScopedAccounts,
   getScopedRecords,
+  loadUidHidden,
   maskUid,
   normalizeAccountFilter,
+  saveUidHidden,
   type AccountFilter,
 } from "../lib/accounts";
 import {
@@ -254,6 +256,8 @@ export default function GachaArchive() {
   const [showAllPools, setShowAllPools] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [archiveLoadError, setArchiveLoadError] = useState<string | null>(null);
+  const [uidHidden, setUidHidden] = useState(false);
+  const showUid = uidHidden ? maskUid : (uid: string) => uid;
   const desktopHost = useSyncExternalStore(
     subscribeDesktopHost,
     getDesktopHostSnapshot,
@@ -266,6 +270,8 @@ export default function GachaArchive() {
   useEffect(() => {
     let cancelled = false;
     const hydrate = async () => {
+      // Before any record appears: a hidden UID must not flash up.
+      setUidHidden(loadUidHidden());
       let hasBrowserCopy = false;
       const saved = localStorage.getItem(LOCAL_CACHE_KEY);
       if (saved) {
@@ -584,7 +590,7 @@ export default function GachaArchive() {
       });
       const json = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(json.error?.message ?? "無法複製抽卡網址");
-      const account = json.uid ? ` UID ${maskUid(json.uid)} ` : "";
+      const account = json.uid ? ` UID ${showUid(json.uid)} ` : "";
       setCopyResult({
         ok: true,
         text: `已複製${GAME_META[game].name}${account}的網址，大約可以用到 ${formatRelativeTime(json.expiresAt)}。`,
@@ -597,6 +603,11 @@ export default function GachaArchive() {
     } finally {
       setCopyingLink(null);
     }
+  };
+
+  const changeUidHidden = (hidden: boolean) => {
+    setUidHidden(hidden);
+    saveUidHidden(hidden);
   };
 
   const changeUpdateSettings = (change: Partial<UpdateSettings>) => {
@@ -681,7 +692,7 @@ export default function GachaArchive() {
         kind: "account",
         account: getAccountKey(selectedAccount),
       });
-      scopeLabel = `${GAME_META[selectedAccount.game].name} UID ${maskUid(selectedAccount.uid)}`;
+      scopeLabel = `${GAME_META[selectedAccount.game].name} UID ${showUid(selectedAccount.uid)}`;
       filenameScope = `-${GAME_META[selectedAccount.game].name}-${privateAccountFileLabel(selectedAccount.uid)}`;
     }
 
@@ -811,7 +822,7 @@ export default function GachaArchive() {
                 <strong>目前帳號</strong>
                 <small>
                   {selectedAccount
-                    ? `${GAME_META[selectedAccount.game].name} · UID ${maskUid(selectedAccount.uid)} · ${formatCompact(accountExportRecords.length)} 筆`
+                    ? `${GAME_META[selectedAccount.game].name} · UID ${showUid(selectedAccount.uid)} · ${formatCompact(accountExportRecords.length)} 筆`
                     : "請先選擇一個帳號"}
                 </small>
               </button>
@@ -1022,7 +1033,7 @@ export default function GachaArchive() {
                   <optgroup key={game} label={GAME_META[game].name}>
                     {accounts.map((account) => (
                       <option key={getAccountKey(account)} value={getAccountKey(account)}>
-                        {GAME_META[game].name} · UID {maskUid(account.uid)}
+                        {GAME_META[game].name} · UID {showUid(account.uid)}
                       </option>
                     ))}
                   </optgroup>
@@ -1054,7 +1065,7 @@ export default function GachaArchive() {
           eyebrow="目前最深保底"
           value={deepestPool ? `${deepestPool.current} 抽` : "—"}
           note={deepestPool
-            ? `${GAME_META[deepestPool.game].name} · UID ${maskUid(deepestPool.uid)}`
+            ? `${GAME_META[deepestPool.game].name} · UID ${showUid(deepestPool.uid)}`
             : "尚無卡池資料"}
         />
       </section>
@@ -1115,7 +1126,7 @@ export default function GachaArchive() {
                 <GameMark game={record.game} />
                 <div>
                   <strong>{getItemLabel(record).name}</strong>
-                  <span>{getRecordPoolLabel(record)} · UID {maskUid(record.uid)} · {record.time.slice(0, 10)}</span>
+                  <span>{getRecordPoolLabel(record)} · UID {showUid(record.uid)} · {record.time.slice(0, 10)}</span>
                 </div>
                 <div className="pity-ticket">
                   <strong>{pity}</strong>
@@ -1145,7 +1156,7 @@ export default function GachaArchive() {
                   <GameMark game={pool.game} small />
                   <div>
                     <strong>{pool.label}</strong>
-                    <span>{GAME_META[pool.game].name} · UID {maskUid(pool.uid)} · 累計 {pool.total} 抽</span>
+                    <span>{GAME_META[pool.game].name} · UID {showUid(pool.uid)} · 累計 {pool.total} 抽</span>
                   </div>
                   <b>{pool.current}<small> / {pool.cap}</small></b>
                 </div>
@@ -1227,7 +1238,11 @@ export default function GachaArchive() {
             </thead>
             <tbody>
               {filteredRecords.slice(0, visibleCount).map((record) => (
-                <RecordRow key={`${record.game}:${record.uid}:${record.id}`} record={record} />
+                <RecordRow
+                  key={`${record.game}:${record.uid}:${record.id}`}
+                  record={record}
+                  uid={showUid(record.uid)}
+                />
               ))}
             </tbody>
           </table>
@@ -1282,6 +1297,14 @@ export default function GachaArchive() {
               啟動時檢查
             </label>
           )}
+          <label title="截圖或直播時，把畫面上的 UID 遮成 900•••01 這種形式；存檔與匯出不受影響">
+            <input
+              type="checkbox"
+              checked={uidHidden}
+              onChange={(event) => changeUidHidden(event.target.checked)}
+            />
+            隱藏 UID
+          </label>
           {status.available && <button onClick={downloadDiagnostics}>下載診斷記錄</button>}
           {status.available && (
             <button onClick={shutdownService}>
@@ -1430,7 +1453,7 @@ export default function GachaArchive() {
   );
 }
 
-function RecordRow({ record }: { record: PullRecord }) {
+function RecordRow({ record, uid }: { record: PullRecord; uid: string }) {
   const item = getItemLabel(record);
   return (
     <tr>
@@ -1439,7 +1462,7 @@ function RecordRow({ record }: { record: PullRecord }) {
       <td><strong>{item.name}</strong><small>{item.type}</small></td>
       <td><span className={`rarity rarity--${isHighRarity(record) ? "high" : isMidRarity(record) ? "mid" : "base"}`}>{getRarityLabel(record)}</span></td>
       <td>{getRecordPoolLabel(record)}</td>
-      <td><code>{maskUid(record.uid)}</code></td>
+      <td><code>{uid}</code></td>
     </tr>
   );
 }

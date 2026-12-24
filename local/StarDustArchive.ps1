@@ -9,7 +9,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = "Stop"
 
 $script:ServiceName = "StarDustArchive"
-$script:ServiceVersion = "1.3.0"
+$script:ServiceVersion = "1.3.1"
 $script:UigfVersion = "v4.2"
 $script:BindAddress = "127.0.0.1"
 $script:Port = 27183

@@ -92,7 +92,22 @@ test("provides a game-qualified account selector for the whole dashboard", async
   assert.match(component, /className="account-picker"/);
   assert.match(component, /全部帳號（彙總/);
   assert.match(component, /getScopedRecords\(archive\.records, gameFilter, effectiveAccountFilter\)/);
-  assert.match(component, /UID \{maskUid\(pool\.uid\)\}/);
+  assert.match(component, /UID \{showUid\(pool\.uid\)\}/);
+});
+
+test("shows complete UIDs unless the player hides them, everywhere at once", async () => {
+  const component = await readFile(
+    new URL("../app/components/GachaArchive.tsx", import.meta.url),
+    "utf8",
+  );
+
+  // One import and one use: every UID on the page follows the same switch.
+  assert.equal(component.match(/maskUid/g).length, 2);
+  assert.match(component, /const showUid = uidHidden \? maskUid : \(uid: string\) => uid;/);
+  assert.doesNotMatch(component, /UID \$?\{[a-zA-Z]+\.uid\}|uid=\{[a-zA-Z]+\.uid\}|<code>\{record\.uid\}/);
+  // Read before any record appears, or a hidden UID would flash up at the start.
+  const settingRead = component.indexOf("setUidHidden(loadUidHidden())");
+  assert.ok(settingRead > 0 && settingRead < component.indexOf("setArchive(localArchive)"));
 });
 
 test("offers explicit full, current-game, and current-account UIGF exports", async () => {
