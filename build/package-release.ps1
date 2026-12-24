@@ -107,6 +107,7 @@ New-Item -ItemType Directory -Path $openAiSource -Force | Out-Null
 Copy-Item -LiteralPath (Join-Path $projectRoot ".openai\hosting.json") -Destination $openAiSource -Force
 
 $rootSourceFiles = @(
+    ".gitattributes",
     ".gitignore",
     "drizzle.config.ts",
     "eslint.config.mjs",
