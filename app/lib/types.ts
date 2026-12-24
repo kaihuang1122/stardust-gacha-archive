@@ -8,10 +8,14 @@ export interface PullRecord {
   game: GameKey;
   gachaType: string;
   uigfGachaType?: string;
+  /** Genshin only: "5001" marks a Lightrace Wish inside pool 500. */
+  opGachaType?: string;
   gachaId?: string;
+  /** Empty while the Genshin item index does not know the item yet. */
   itemId: string;
   name: string;
   itemType: string;
+  /** 0 while unknown: UIGF files may leave the rarity out. */
   rank: number;
   count: string;
   time: string;
@@ -49,6 +53,7 @@ export interface UigfItem {
   time: string;
   gacha_type?: string;
   uigf_gacha_type?: string;
+  op_gacha_type?: string;
   gacha_id?: string;
 }
 
@@ -90,6 +95,14 @@ export interface ServiceStatus {
     games?: Partial<Record<GameKey, number>>;
     accounts?: number;
   };
+  /** Set when this start found the archive damaged or missing and used a copy. */
+  recovery?: {
+    records: number;
+    /** Unix seconds: when the copy now in use was last updated. */
+    savedAt: string;
+    /** Empty when the archive was missing. */
+    damagedFile: string;
+  } | null;
   lastSync?: string | null;
 }
 
@@ -140,6 +153,7 @@ export function isMidRarity(record: PullRecord): boolean {
 }
 
 export function getRarityLabel(record: PullRecord): string {
+  if (!record.rank) return "—";
   if (record.game === "nap") {
     if (record.rank === 4) return "S";
     if (record.rank === 3) return "A";
@@ -157,7 +171,7 @@ export function getPoolLabel(game: GameKey, type: string): string {
       "301": "角色活動祈願",
       "400": "角色活動祈願",
       "302": "武器活動祈願",
-      "500": "集錄祈願",
+      "500": "集錄／溯光祈願",
     },
     hkrpg: {
       "1": "常駐躍遷",
@@ -172,9 +186,19 @@ export function getPoolLabel(game: GameKey, type: string): string {
       "2": "獨家頻道",
       "3": "音擎頻道",
       "5": "邦布頻道",
+      "102": "獨家重映",
+      "103": "音擎回響",
     },
   };
   return labels[game][type] ?? `卡池 ${type}`;
+}
+
+/** Chronicled and Lightrace Wish share pool 500 and its pity, but not their name. */
+export function getRecordPoolLabel(record: PullRecord): string {
+  if (record.game === "hk4e" && record.gachaType === "500") {
+    return record.opGachaType === "5001" ? "溯光祈願" : "集錄祈願";
+  }
+  return getPoolLabel(record.game, record.gachaType);
 }
 
 export function getPityCap(game: GameKey, type: string): number {
@@ -186,6 +210,6 @@ export function getPityCap(game: GameKey, type: string): number {
     if (type === "2") return 50;
     return type === "12" || type === "22" ? 80 : 90;
   }
-  if (game === "nap") return type === "3" || type === "5" ? 80 : 90;
+  if (game === "nap") return type === "3" || type === "5" || type === "103" ? 80 : 90;
   return 90;
 }

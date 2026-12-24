@@ -1,3 +1,6 @@
+// Builds both offline indexes from one pinned copy of HoYo.Gacha's metadata:
+//   genshin-item-map.json  name (any language) -> id, because Genshin's API sends no id
+//   item-details.json      id -> category, rarity, name, because UIGF files may hold only ids
 import { readFile, mkdir, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { dirname, resolve } from "node:path";
@@ -10,7 +13,7 @@ const outputPath = resolve(
   process.argv[3] ?? resolve(projectRoot, "local/metadata/genshin-item-map.json"),
 );
 const expectedDataSha1 = (
-  process.argv[4] ?? "127df87d362d07954ce423cab69adf91f1c372d0"
+  process.argv[4] ?? "f19a58317b02c78ebc719d80293298ee20632fa2"
 ).toLowerCase();
 
 const inputBytes = await readFile(inputPath);
@@ -75,16 +78,17 @@ const items = [...namesById]
   .filter(([, names]) => names.length > 0)
   .sort(([left], [right]) => Number(left) - Number(right));
 
+const source = {
+  project: "lgou2w/HoYo.Gacha",
+  asset: "tauri/src/assets/GachaMetadata.json",
+  updater: "https://hoyo-gacha-v1.lgou2w.com/GachaMetadata/v2/index.json",
+  dataSha1,
+  license: "HoYo.Gacha project: MIT OR Apache-2.0; game names remain property of their rights holders",
+};
 const output = {
   schemaVersion: 1,
   generatedAt,
-  source: {
-    project: "lgou2w/HoYo.Gacha",
-    asset: "tauri/src/assets/GachaMetadata.json",
-    updater: "https://hoyo-gacha-v1.lgou2w.com/GachaMetadata/v2/index.json",
-    dataSha1,
-    license: "HoYo.Gacha project: MIT OR Apache-2.0; game names remain property of their rights holders",
-  },
+  source,
   supplements: reviewedSupplements.map(({ id, source }) => ({ id, source })),
   ambiguousNames: [...ambiguousNames].sort((left, right) => left.localeCompare(right, "en")),
   items,
@@ -93,3 +97,17 @@ const output = {
 await mkdir(dirname(outputPath), { recursive: true });
 await writeFile(outputPath, `${JSON.stringify(output)}\n`, "utf8");
 console.log(`Wrote ${items.length} Genshin items to ${outputPath}`);
+
+const games = {};
+for (const [business, game] of [[0, "hk4e"], [1, "hkrpg"], [2, "nap"]]) {
+  games[game] = metadata.find((entry) => entry.Business === business).Categories.map((category) => {
+    const localized = category.I18n["zh-tw"];
+    return {
+      type: localized.Category,
+      items: category.Entries.map(([id, rank], index) => [String(id), rank, localized.Entries[index]]),
+    };
+  });
+}
+const detailsPath = resolve(dirname(outputPath), "item-details.json");
+await writeFile(detailsPath, `${JSON.stringify({ schemaVersion: 1, generatedAt, source, games })}\n`, "utf8");
+console.log(`Wrote ${Object.values(games).flat().flatMap(({ items }) => items).length} item details to ${detailsPath}`);

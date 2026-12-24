@@ -1,3 +1,4 @@
+import { APP_VERSION } from "./version";
 import type {
   AccountInfo,
   ArchiveState,
@@ -9,19 +10,21 @@ import type {
 } from "./types";
 
 const GAME_KEYS: GameKey[] = ["hk4e", "hkrpg", "nap"];
-const GACHA_TYPES: Record<GameKey, ReadonlySet<string>> = {
-  hk4e: new Set(["100", "200", "301", "302", "400", "500"]),
-  hkrpg: new Set(["1", "2", "11", "12", "21", "22"]),
-  nap: new Set(["1", "2", "3", "5"]),
+/** Pool types whose Genshin pair of fields must agree. Others are accepted as they are. */
+const HK4E_KNOWN_TYPES = new Set(["100", "200", "301", "302", "400", "500"]);
+/** ZZZ's own history page also uses these longer codes for the same pools. */
+const NAP_POOL_ALIASES: Record<string, string> = {
+  "1001": "1",
+  "2001": "2",
+  "3001": "3",
+  "5001": "5",
+  "12001": "102",
+  "13001": "103",
 };
-const HK4E_CANONICAL_TYPES = new Set(["100", "200", "301", "302", "500"]);
 const DIGITS = /^\d+$/;
 const RECORD_ID = /^\d{1,19}$/;
 const RECORD_TIME = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2})$/;
 
-interface ParseOptions {
-  allowIncompleteGenshinItemId?: boolean;
-}
 
 function isObject(value: unknown): value is Record<string, unknown> {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -74,7 +77,7 @@ function optionalNonEmptyString(value: unknown, path: string): string | undefine
 }
 
 function optionalDigitString(value: unknown, path: string): string | undefined {
-  if (typeof value === "undefined") return undefined;
+  if (typeof value === "undefined" || value === "") return undefined;
   if (typeof value !== "string" || !DIGITS.test(value)) {
     invalid(path, "若有提供，必須是只含數字的字串");
   }
@@ -106,19 +109,19 @@ function normalizeHk4eCanonicalType(value: string): string {
   return value === "400" ? "301" : value;
 }
 
-function normalizeRecord(
-  game: GameKey,
-  value: unknown,
-  path: string,
-  options: ParseOptions,
-): UigfItem {
+function normalizeRecord(game: GameKey, value: unknown, path: string): UigfItem {
   if (!isObject(value)) invalid(path, "每筆記錄都必須是物件");
 
   if (typeof value.id !== "string" || !RECORD_ID.test(value.id)) {
     invalid(`${path}.id`, "必須是 1–19 位數字字串；不可使用可能失真的 JSON 數字");
   }
+  // Genshin's own API leaves item_id empty, so a record may arrive with only a
+  // name. It is still a real pull; the local service fills the id in later.
+  const hasName = [value.name, value.item_name].some(
+    (name) => typeof name === "string" && name.trim(),
+  );
   const itemId = game === "hk4e"
-    && options.allowIncompleteGenshinItemId
+    && hasName
     && (
       typeof value.item_id === "undefined"
       || (typeof value.item_id === "string" && !value.item_id.trim())
@@ -130,13 +133,13 @@ function normalizeRecord(
     invalid(`${path}.time`, "格式必須是 YYYY-MM-DD HH:mm:ss，且日期時間必須有效");
   }
 
-  const gachaType = requiredString(value.gacha_type, `${path}.gacha_type`);
-  if (!GACHA_TYPES[game].has(gachaType)) {
-    invalid(
-      `${path}.gacha_type`,
-      `${game} 不支援卡池類型 ${gachaType}；可用值為 ${[...GACHA_TYPES[game]].join("、")}`,
-    );
-  }
+  // Games keep adding pools. One this version has no name for is shown as
+  // "卡池 N"; refusing it would lock the player out of the whole archive.
+  const rawGachaType = requiredString(value.gacha_type, `${path}.gacha_type`);
+  if (!DIGITS.test(rawGachaType)) invalid(`${path}.gacha_type`, "必須是只含數字的字串");
+  const gachaType = game === "nap"
+    ? NAP_POOL_ALIASES[rawGachaType] ?? rawGachaType
+    : rawGachaType;
 
   const item: UigfItem = {
     id: value.id,
@@ -162,16 +165,17 @@ function normalizeRecord(
       `${path}.uigf_gacha_type`,
     );
     const canonicalType = normalizeHk4eCanonicalType(rawCanonicalType);
-    if (!HK4E_CANONICAL_TYPES.has(canonicalType)) {
-      invalid(
-        `${path}.uigf_gacha_type`,
-        `不是有效的 UIGF 原神卡池類型；可用值為 ${[...HK4E_CANONICAL_TYPES].join("、")}`,
-      );
+    if (!DIGITS.test(canonicalType)) {
+      invalid(`${path}.uigf_gacha_type`, "必須是只含數字的字串");
     }
-    if (canonicalType !== normalizeHk4eCanonicalType(gachaType)) {
+    if (
+      HK4E_KNOWN_TYPES.has(gachaType)
+      && canonicalType !== normalizeHk4eCanonicalType(gachaType)
+    ) {
       invalid(`${path}.uigf_gacha_type`, "與 gacha_type 所代表的卡池不一致");
     }
     item.uigf_gacha_type = canonicalType;
+    if (value.op_gacha_type === "5001") item.op_gacha_type = "5001";
     const gachaId = optionalNonEmptyString(value.gacha_id, `${path}.gacha_id`);
     if (gachaId) item.gacha_id = gachaId;
   } else if (game === "hkrpg") {
@@ -184,12 +188,7 @@ function normalizeRecord(
   return item;
 }
 
-function normalizeAccount(
-  game: GameKey,
-  value: unknown,
-  index: number,
-  options: ParseOptions,
-): UigfAccount {
+function normalizeAccount(game: GameKey, value: unknown, index: number): UigfAccount {
   const path = `${game}[${index}]`;
   if (!isObject(value)) invalid(path, "帳號資料必須是物件");
   if (!Array.isArray(value.list)) invalid(`${path}.list`, "必須是陣列");
@@ -199,7 +198,7 @@ function normalizeAccount(
     timezone: normalizeTimezone(value.timezone, `${path}.timezone`),
     lang: normalizeLang(value.lang, `${path}.lang`),
     list: value.list.map((item, itemIndex) =>
-      normalizeRecord(game, item, `${path}.list[${itemIndex}]`, options)),
+      normalizeRecord(game, item, `${path}.list[${itemIndex}]`)),
   };
 }
 
@@ -231,7 +230,7 @@ function legacyToUigf(input: Record<string, unknown>): Record<string, unknown> |
     info: {
       export_timestamp: Math.floor(Date.now() / 1000),
       export_app: "星塵檔案（舊格式轉換）",
-      export_app_version: "1.1.1",
+      export_app_version: APP_VERSION,
       version: "v4.2",
     },
     [game]: [{
@@ -243,14 +242,14 @@ function legacyToUigf(input: Record<string, unknown>): Record<string, unknown> |
   };
 }
 
-function normalizeRank(game: GameKey, item: UigfItem): number {
-  if (typeof item.rank_type === "undefined") return game === "nap" ? 2 : 3;
-  return Number.parseInt(item.rank_type, 10);
-}
+const UNKNOWN_NAME = "未知項目";
+const UNKNOWN_TYPE = "未知";
 
-function compareIds(a: string, b: string): number {
+/** Orders decimal ids of any length by value, without losing digits to Number. */
+export function compareIds(a: string, b: string): number {
   if (a.length !== b.length) return a.length - b.length;
-  return a.localeCompare(b);
+  if (a === b) return 0;
+  return a < b ? -1 : 1;
 }
 
 function accountToRecords(game: GameKey, account: UigfAccount): PullRecord[] {
@@ -261,17 +260,26 @@ function accountToRecords(game: GameKey, account: UigfAccount): PullRecord[] {
     game,
     gachaType: item.gacha_type as string,
     uigfGachaType: game === "hk4e" ? item.uigf_gacha_type : undefined,
+    opGachaType: item.op_gacha_type,
     gachaId: item.gacha_id,
     itemId: item.item_id as string,
-    name: item.name ?? item.item_name ?? "未知項目",
-    itemType: item.item_type ?? "未知",
-    rank: normalizeRank(game, item),
+    name: item.name || item.item_name || UNKNOWN_NAME,
+    itemType: item.item_type || UNKNOWN_TYPE,
+    rank: Number.parseInt(item.rank_type ?? "0", 10),
     count: item.count ?? "1",
     time: item.time,
   }));
 }
 
-function parseUigfWithOptions(input: unknown, options: ParseOptions): UigfFile {
+/** Miliastra Wonderland records, a UIGF v4.2 section this app cannot store yet. */
+export function countUnsupportedRecords(input: unknown): number {
+  const accounts = isObject(input) && Array.isArray(input.hk4e_ugc) ? input.hk4e_ugc : [];
+  return accounts.reduce<number>((count, account) => (
+    isObject(account) && Array.isArray(account.list) ? count + account.list.length : count
+  ), 0);
+}
+
+export function parseUigf(input: unknown): UigfFile {
   if (!isObject(input)) throw new Error("檔案不是有效的 JSON 物件");
 
   const source = legacyToUigf(input) ?? input;
@@ -302,24 +310,15 @@ function parseUigfWithOptions(input: unknown, options: ParseOptions): UigfFile {
     const accounts = source[game];
     if (!Array.isArray(accounts)) invalid(game, "必須是帳號陣列");
     result[game] = accounts.map((account, index) => (
-      normalizeAccount(game, account, index, options)
+      normalizeAccount(game, account, index)
     ));
   }
 
   return result;
 }
 
-export function parseUigf(input: unknown): UigfFile {
-  return parseUigfWithOptions(input, {});
-}
-
 export function archiveFromUigf(input: unknown, source: ArchiveState["source"]): ArchiveState {
-  const uigf = parseUigfWithOptions(input, {
-    // Older local archives can contain the empty item_id returned by Genshin's API.
-    // Keep this compatibility path private to trusted service responses: imported
-    // UIGF files still go through parseUigf's strict v4 validation.
-    allowIncompleteGenshinItemId: source === "service",
-  });
+  const uigf = parseUigf(input);
   const accountMap = new Map<string, AccountInfo>();
   const records: PullRecord[] = [];
 
@@ -349,10 +348,25 @@ export function archiveFromUigf(input: unknown, source: ArchiveState["source"]):
   };
 }
 
+/** Never trades a known value for a blank: a file may hold nothing but ids. */
+function mergeRecord(stored: PullRecord | undefined, incoming: PullRecord): PullRecord {
+  if (!stored) return incoming;
+  return {
+    ...incoming,
+    itemId: incoming.itemId || stored.itemId,
+    name: incoming.name === UNKNOWN_NAME ? stored.name : incoming.name,
+    itemType: incoming.itemType === UNKNOWN_TYPE ? stored.itemType : incoming.itemType,
+    rank: incoming.rank || stored.rank,
+    opGachaType: incoming.opGachaType ?? stored.opGachaType,
+    gachaId: incoming.gachaId ?? stored.gachaId,
+  };
+}
+
 export function mergeArchives(base: ArchiveState, incoming: ArchiveState): ArchiveState {
   const recordMap = new Map<string, PullRecord>();
   for (const record of [...base.records, ...incoming.records]) {
-    recordMap.set(`${record.game}:${record.uid}:${record.id}`, record);
+    const key = `${record.game}:${record.uid}:${record.id}`;
+    recordMap.set(key, mergeRecord(recordMap.get(key), record));
   }
 
   const accountMap = new Map<string, AccountInfo>();
@@ -368,37 +382,31 @@ export function mergeArchives(base: ArchiveState, incoming: ArchiveState): Archi
   };
 }
 
-function recordToUigfItem(record: PullRecord): UigfItem {
-  if (!record.itemId?.trim()) {
-    const gameLabel = record.game === "hk4e" ? "原神" : record.game;
-    throw new Error(
-      `${gameLabel}記錄 ${record.id} 尚未補齊 item_id，無法匯出有效 UIGF；請先重新同步或更新本機資料`,
-    );
-  }
+/** Records UIGF wants an item_id for, but whose item is not in the index yet. */
+export function countMissingItemIds(records: PullRecord[]): number {
+  return records.reduce((count, record) => (record.itemId.trim() ? count : count + 1), 0);
+}
 
+function recordToUigfItem(record: PullRecord): UigfItem {
   const base: UigfItem = {
     id: record.id,
     item_id: record.itemId,
-    name: record.name,
-    item_type: record.itemType,
-    rank_type: String(record.rank),
     count: record.count,
     time: record.time,
     gacha_type: record.gachaType,
   };
+  // Optional in UIGF; leaving them out is honest when they are not known.
+  if (record.name !== UNKNOWN_NAME) base.name = record.name;
+  if (record.itemType !== UNKNOWN_TYPE) base.item_type = record.itemType;
+  if (record.rank) base.rank_type = String(record.rank);
 
   if (record.game === "hk4e") {
     base.uigf_gacha_type = normalizeHk4eCanonicalType(
       record.uigfGachaType ?? record.gachaType,
     );
-  } else if (record.game === "hkrpg") {
-    if (!record.gachaId?.trim()) {
-      throw new Error(`星穹鐵道記錄 ${record.id} 缺少必要的 gacha_id，無法匯出有效 UIGF`);
-    }
-    base.gacha_id = record.gachaId;
-  } else if (record.gachaId) {
-    base.gacha_id = record.gachaId;
+    if (record.opGachaType) base.op_gacha_type = record.opGachaType;
   }
+  if (record.gachaId) base.gacha_id = record.gachaId;
 
   return base;
 }
@@ -408,7 +416,7 @@ export function toUigf(archive: ArchiveState): UigfFile {
     info: {
       export_timestamp: String(Math.floor(Date.now() / 1000)),
       export_app: "星塵檔案",
-      export_app_version: "1.1.1",
+      export_app_version: APP_VERSION,
       version: "v4.2",
     },
   };
@@ -459,7 +467,7 @@ export function toCsv(records: PullRecord[]): string {
       excelText(record.uid),
       record.time,
       record.gachaType,
-      record.rank,
+      record.rank || "",
       record.name,
       record.itemType,
       excelText(record.itemId),

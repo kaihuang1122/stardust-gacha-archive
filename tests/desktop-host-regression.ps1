@@ -98,7 +98,12 @@ Assert-Match $mainForm 'serviceAttached[\s\S]{0,900}(Post|SendAsync)' "An attach
 
 # Cleanup may terminate only the Process object created by this host.  Broad
 # process-name enumeration or shell kill commands could stop unrelated apps.
-Assert-True (-not [regex]::IsMatch($hostSource, 'GetProcessesByName|Process\.GetProcesses\s*\(|\btaskkill\b|\bStop-Process\b', [Text.RegularExpressions.RegexOptions]::IgnoreCase)) "Desktop host contains a broad process-kill path."
+$ignoreCase = [Text.RegularExpressions.RegexOptions]::IgnoreCase
+Assert-True (-not [regex]::IsMatch("$mainForm`n$processJob", 'GetProcessesByName|Process\.GetProcesses\s*\(|\btaskkill\b|\bStop-Process\b', $ignoreCase)) "Desktop host contains a broad process-kill path."
+
+# The entry point looks up another copy by name only to tell the user about it.
+Assert-True (-not [regex]::IsMatch($program, '\.Kill\s*\(|CloseMainWindow|\.Close\s*\(|\btaskkill\b|\bStop-Process\b', $ignoreCase)) "The entry point can end another copy."
+Assert-Match $program 'GetProcessesByName[\s\S]{0,600}ExecutablePath|ExecutablePath[\s\S]{0,600}GetProcessesByName' "A second copy in another folder is not announced."
 Assert-Match $mainForm '(serviceProcess|ownedProcess|childProcess)[\s\S]{0,1000}\.Kill\s*\(|\.Kill\s*\([\s\S]{0,1000}(serviceProcess|ownedProcess|childProcess)' "Desktop host does not limit forced termination to its owned service Process object."
 Assert-Match $processJob '(AssignProcess|AddProcess|ProcessHandle|SafeHandle|\.Handle)' "ProcessJob does not attach the owned child process to its job object."
 
@@ -133,5 +138,12 @@ foreach ($artifact in $requiredArtifacts) {
     $item = Get-Item -LiteralPath (Join-Path $binRoot $artifact)
     Assert-True ($item.Length -gt 0) "Desktop host artifact is empty: $($item.FullName)"
 }
+
+# Closing the window during a retry once left it open for good: two stops used
+# the same process handle, and the error skipped the final Close().
+Assert-Match $mainForm 'if\s*\(serviceStop == null \|\| serviceStop\.IsCompleted\)\s*serviceStop\s*=\s*StopServiceOnceAsync\(\);' "Two stops of the service can overlap."
+Assert-Match $mainForm 'await StopServiceAsync\(\);\s*\}\s*catch\s*\{[^{}]*\}\s*shutdownComplete = true;\s*Close\(\);' "An error while stopping can keep the window open."
+Assert-Match $mainForm 'await StopServiceAsync\(\);\s*primaryButton\.Enabled = true;[^;]*if \(shutdownInProgress\) return;' "A retry can start the service in a closing window."
+Assert-Match $mainForm 'if \(serviceAttached && IsServicePortListening\(\)\)' "Stopping waits for a service that is already gone."
 
 Write-Output "desktop host regression: single instance, strict service identity, hidden startup, safe navigation/messages, retry recovery, attached-service shutdown, owned-child fallback, AppData isolation, and runnable payload passed"

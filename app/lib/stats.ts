@@ -1,5 +1,6 @@
 import { getPityCap, getPoolKey, getPoolLabel, isHighRarity } from "./types";
 import type { GameKey, PullRecord } from "./types";
+import { compareIds } from "./uigf";
 
 export interface PityEvent {
   record: PullRecord;
@@ -21,9 +22,7 @@ export interface PoolSummary {
 }
 
 function compareRecord(a: PullRecord, b: PullRecord): number {
-  if (a.id.length !== b.id.length) return a.id.length - b.id.length;
-  const byId = a.id.localeCompare(b.id);
-  return byId || a.time.localeCompare(b.time);
+  return compareIds(a.id, b.id) || a.time.localeCompare(b.time);
 }
 
 export function getPityEvents(records: PullRecord[]): PityEvent[] {

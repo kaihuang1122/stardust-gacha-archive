@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { access, readFile } from "node:fs/promises";
+import { access, readdir, readFile } from "node:fs/promises";
 import test from "node:test";
 
 async function render() {
@@ -54,6 +54,7 @@ test("offers a separate automatic sync action for each game", async () => {
 
   assert.match(component, /GAME_ORDER\.map\(\(game\) =>[\s\S]*handleSync\(true, game\)/);
   assert.match(component, /automatic \? \{ game: targetGame \}/);
+  assert.match(component, /syncAbortRef\.current\?\.abort\(\)/);
   assert.match(component, /每次只掃描你選的一款遊戲/);
   assert.doesNotMatch(component, /自動尋找可用遊戲/);
 });
@@ -69,7 +70,17 @@ test("keeps service health separate from archive parsing and reports safe client
   assert.match(component, /本機服務已連線，但檔案未載入/);
   assert.match(component, /\/api\/diagnostics\/client-error/);
   assert.match(component, /CLIENT_ERROR_MESSAGE_LIMIT = 240/);
-  assert.match(component, /added > 0 \? `\$\{name\} \+\$\{added\}` : `\$\{name\}已是最新`/);
+});
+
+test("draws the monthly chart only from records that exist", async () => {
+  const component = await readFile(
+    new URL("../app/components/GachaArchive.tsx", import.meta.url),
+    "utf8",
+  );
+
+  // Every game used to get a visible line, even in a month without a record.
+  assert.match(component, /GAME_ORDER\.filter\(\(game\) => bucket\.byGame\[game\] > 0\)\.map/);
+  assert.match(component, /height: `\$\{\(bucket\.total \/ maxMonth\) \* 100\}%`/);
 });
 
 test("provides a game-qualified account selector for the whole dashboard", async () => {
@@ -111,12 +122,14 @@ test("bridges the footer shutdown action to the desktop host", async () => {
   assert.match(component, /desktopHost \? "關閉應用程式" : "停止本機服務"/);
 });
 
-test("ships the local static build and social card", async () => {
-  await Promise.all([
-    access(new URL("../release/app/index.html", import.meta.url)),
-    access(new URL("../release/app/assets/", import.meta.url)),
-    access(new URL("../release/app/icon.svg", import.meta.url)),
-    access(new URL("../public/og.png", import.meta.url)),
-    access(new URL("../public/icon.svg", import.meta.url)),
-  ]);
+test("ships a local build with exactly the files its page uses", async () => {
+  const folder = new URL("../release/app/", import.meta.url);
+  const html = await readFile(new URL("index.html", folder), "utf8");
+  const used = [...html.matchAll(/(?:src|href)="\.\/([^"]+)"/g)].map((match) => match[1]).sort();
+  const shipped = (await readdir(folder, { recursive: true, withFileTypes: true }))
+    .filter((entry) => entry.isFile() && entry.name !== "index.html")
+    .map((entry) => `assets/${entry.name}`)
+    .sort();
+  assert.deepEqual(shipped, used);
+  await access(new URL("../public/og.png", import.meta.url));
 });

@@ -59,6 +59,7 @@ $requiredRuntime = @(
     "WebView2-LICENSE.txt",
     "local\StarDustArchive.ps1",
     "local\metadata\genshin-item-map.json",
+    "local\metadata\item-details.json",
     "local\metadata\HoYo.Gacha-LICENSE-MIT.txt",
     "THIRD-PARTY-NOTICES.md",
     "release\app\index.html"
@@ -141,7 +142,8 @@ $hashLines = @($windowsZip, $sourceZip) | ForEach-Object {
     "$hash *$($item.Name)"
 }
 $hashPath = Join-Path $outputRoot ("SHA256SUMS-v" + $Version + ".txt")
-[IO.File]::WriteAllLines($hashPath, $hashLines, (New-Object Text.UTF8Encoding($false)))
+# LF line ends: sha256sum -c takes a carriage return for part of the file name.
+[IO.File]::WriteAllText($hashPath, (($hashLines -join "`n") + "`n"), (New-Object Text.UTF8Encoding($false)))
 
 Write-Host "Release packages created:" -ForegroundColor Green
 Get-Item -LiteralPath $windowsZip, $sourceZip, $hashPath | Select-Object FullName, Length

@@ -2,6 +2,8 @@
 
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { DEMO_ARCHIVE } from "../lib/demo-data";
+import { getItemLabel } from "../lib/items";
+import { APP_VERSION } from "../lib/version";
 import {
   ALL_ACCOUNTS,
   getAccountKey,
@@ -18,9 +20,16 @@ import {
   getPoolSummaries,
 } from "../lib/stats";
 import {
+  describeSyncProgress,
+  describeSyncResults,
+  getSyncWarning,
+  readSyncResponse,
+  type SyncProgress,
+} from "../lib/sync";
+import {
   GAME_META,
   getRarityLabel,
-  getPoolLabel,
+  getRecordPoolLabel,
   isHighRarity,
   isMidRarity,
   type ArchiveState,
@@ -31,6 +40,8 @@ import {
 } from "../lib/types";
 import {
   archiveFromUigf,
+  countMissingItemIds,
+  countUnsupportedRecords,
   mergeArchives,
   parseUigf,
   toCsv,
@@ -42,6 +53,7 @@ import "./gacha-archive.css";
 const GAME_ORDER: GameKey[] = ["hk4e", "hkrpg", "nap"];
 const LOCAL_CACHE_KEY = "stardust-archive-uigf-v4";
 const CLIENT_ERROR_MESSAGE_LIMIT = 240;
+const POOL_PREVIEW_COUNT = 6;
 
 type RankFilter = "all" | "high" | "mid";
 type UigfExportTarget = "all" | "game" | "account";
@@ -190,8 +202,11 @@ function EmptyBars() {
   );
 }
 
+const EMPTY_ARCHIVE: ArchiveState = { records: [], accounts: [], updatedAt: null, source: "empty" };
+
 export default function GachaArchive() {
-  const [archive, setArchive] = useState<ArchiveState>(DEMO_ARCHIVE);
+  // The demo only appears once it is clear that there is nothing real to show.
+  const [archive, setArchive] = useState<ArchiveState>(EMPTY_ARCHIVE);
   const [status, setStatus] = useState<ServiceStatus>({ available: false });
   const [gameFilter, setGameFilter] = useState<GameFilter>("all");
   const [accountFilter, setAccountFilter] = useState<AccountFilter>(ALL_ACCOUNTS);
@@ -203,6 +218,12 @@ export default function GachaArchive() {
   const [syncGame, setSyncGame] = useState<GameKey>("hk4e");
   const [syncing, setSyncing] = useState(false);
   const [syncingGame, setSyncingGame] = useState<GameKey | null>(null);
+  const [syncProgress, setSyncProgress] = useState<SyncProgress | null>(null);
+  const [syncError, setSyncError] = useState<string | null>(null);
+  const [fullScan, setFullScan] = useState(false);
+  const [updatingIndex, setUpdatingIndex] = useState(false);
+  const [importingPrevious, setImportingPrevious] = useState(false);
+  const [showAllPools, setShowAllPools] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
   const [archiveLoadError, setArchiveLoadError] = useState<string | null>(null);
   const desktopHost = useSyncExternalStore(
@@ -211,15 +232,19 @@ export default function GachaArchive() {
     getDesktopHostServerSnapshot,
   );
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const syncAbortRef = useRef<AbortController | null>(null);
+  const syncDialogRef = useRef<HTMLDialogElement>(null);
 
   useEffect(() => {
     let cancelled = false;
     const hydrate = async () => {
+      let hasBrowserCopy = false;
       const saved = localStorage.getItem(LOCAL_CACHE_KEY);
       if (saved) {
         try {
           const localArchive = archiveFromUigf(JSON.parse(saved), "import");
-          if (localArchive.records.length && !cancelled) setArchive(localArchive);
+          hasBrowserCopy = localArchive.records.length > 0;
+          if (hasBrowserCopy && !cancelled) setArchive(localArchive);
         } catch {
           localStorage.removeItem(LOCAL_CACHE_KEY);
         }
@@ -241,6 +266,7 @@ export default function GachaArchive() {
         setStatus({ ...statusResult.value, available: true });
       } else {
         setStatus({ available: false });
+        if (!hasBrowserCopy) setArchive(DEMO_ARCHIVE);
       }
 
       if (archiveResult.status === "fulfilled") {
@@ -259,9 +285,22 @@ export default function GachaArchive() {
 
   useEffect(() => {
     if (!toast) return;
-    const timer = window.setTimeout(() => setToast(null), 3600);
+    // Give longer messages time to be read.
+    const timer = window.setTimeout(() => setToast(null), Math.max(3600, toast.length * 130));
     return () => window.clearTimeout(timer);
   }, [toast]);
+
+  useEffect(() => {
+    const dialog = syncDialogRef.current;
+    if (!dialog || dialog.open === syncOpen) return;
+    if (!syncOpen) {
+      dialog.close();
+      return;
+    }
+    // showModal() keeps the keyboard inside and returns the focus afterwards.
+    dialog.showModal();
+    dialog.querySelector<HTMLButtonElement>(".auto-sync__games button")?.focus();
+  }, [syncOpen]);
 
   const effectiveAccountFilter = normalizeAccountFilter(
     accountFilter,
@@ -300,6 +339,11 @@ export default function GachaArchive() {
     || !accountExportRecords.length;
   const pityEvents = useMemo(() => getPityEvents(gameRecords), [gameRecords]);
   const poolSummaries = useMemo(() => getPoolSummaries(gameRecords), [gameRecords]);
+  const visiblePools = showAllPools ? poolSummaries : poolSummaries.slice(0, POOL_PREVIEW_COUNT);
+  const missingItemIds = useMemo(
+    () => (archive.source === "demo" ? 0 : countMissingItemIds(archive.records)),
+    [archive.records, archive.source],
+  );
   const monthly = useMemo(() => getMonthlyBuckets(gameRecords), [gameRecords]);
   const highCount = gameRecords.filter(isHighRarity).length;
   const midCount = gameRecords.filter(isMidRarity).length;
@@ -316,7 +360,8 @@ export default function GachaArchive() {
       ))
       .filter((record) => {
         if (!normalizedQuery) return true;
-        return [record.name, record.itemType, getPoolLabel(record.game, record.gachaType)]
+        const item = getItemLabel(record);
+        return [item.name, record.name, item.type, getRecordPoolLabel(record)]
           .join(" ")
           .toLocaleLowerCase("zh-TW")
           .includes(normalizedQuery);
@@ -371,6 +416,7 @@ export default function GachaArchive() {
     if (syncing) return;
     setSyncOpen(false);
     setSyncUrl("");
+    setSyncError(null);
   };
 
   const handleImport = async (file: File) => {
@@ -378,6 +424,7 @@ export default function GachaArchive() {
       const raw = await file.text();
       const json = JSON.parse(raw);
       const normalized = parseUigf(json);
+      let summary = "";
 
       if (status.available) {
         const response = await fetch("/api/import", {
@@ -389,6 +436,10 @@ export default function GachaArchive() {
           const error = await response.json().catch(() => ({}));
           throw new Error(error.error?.message ?? error.message ?? "本機服務無法匯入這份檔案");
         }
+        const result = await response.json().catch(() => ({}));
+        summary = result.added > 0
+          ? `：新增 ${formatCompact(result.added)} 筆`
+          : "：沒有新的記錄";
         const next = await fetchServiceArchive("import_refresh");
         setArchive(next);
         setArchiveLoadError(null);
@@ -399,7 +450,11 @@ export default function GachaArchive() {
         setArchive(next);
         persistBrowserCopy(next);
       }
-      setToast(`已匯入 ${file.name}`);
+      const unsupported = countUnsupportedRecords(json);
+      if (unsupported) {
+        summary += `。檔案裡另有 ${formatCompact(unsupported)} 筆千星奇域記錄，目前無法收錄，請保留原檔`;
+      }
+      setToast(`已匯入 ${file.name}${summary}`);
     } catch (error) {
       setToast(error instanceof Error ? error.message : "匯入失敗，請檢查檔案格式");
     } finally {
@@ -422,52 +477,76 @@ export default function GachaArchive() {
     }
 
     const targetGame = automaticGame ?? syncGame;
+    const controller = new AbortController();
+    syncAbortRef.current = controller;
     setSyncing(true);
     setSyncingGame(automatic ? targetGame : null);
+    setSyncProgress(null);
+    setSyncError(null);
     try {
       const response = await fetch("/api/sync", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(
-          automatic ? { game: targetGame } : { url: syncUrl.trim(), game: syncGame },
-        ),
+        headers: { "Content-Type": "application/json", Accept: "application/x-ndjson" },
+        body: JSON.stringify({
+          ...(automatic ? { game: targetGame } : { url: syncUrl.trim(), game: syncGame }),
+          full: fullScan,
+        }),
+        signal: controller.signal,
       });
-      const json = await response.json().catch(() => ({}));
-      if (!response.ok) {
-        const message = json.error?.message ?? json.message ?? "同步失敗";
-        const diagnostic = json.diagnosticId ? `（診斷編號 ${json.diagnosticId}）` : "";
-        throw new Error(`${message}${diagnostic}`);
-      }
+      const outcome = await readSyncResponse(response, (event) => {
+        // A "waiting" line only names its phase; keep the pool it interrupts.
+        setSyncProgress((current) => ({ ...current, ...event }));
+      });
       const next = await fetchServiceArchive("sync_refresh");
       setArchive(next);
       setArchiveLoadError(null);
+      const warning = getSyncWarning(outcome.results);
       setStatus((current) => ({
         ...current,
         available: true,
         lastSync: new Date().toISOString(),
+        recovery: warning ? current.recovery : null,
       }));
+      if (warning) {
+        setSyncError(warning);
+        return;
+      }
       setSyncOpen(false);
-      setSyncUrl("");
-      const resultSummary = Array.isArray(json.results)
-        ? json.results.map((result: { game: GameKey; status?: string; added?: number }) => {
-            const name = GAME_META[result.game]?.name ?? result.game;
-            if (result.status === "synced") {
-              const added = result.added ?? 0;
-              return added > 0 ? `${name} +${added}` : `${name}已是最新`;
-            }
-            if (result.status === "not_found") return `${name}略過`;
-            return `${name}未完成`;
-          }).join("、")
-        : "";
+      setFullScan(false);
+      const summary = describeSyncResults(outcome.results);
       setToast(
-        `同步完成${resultSummary ? `：${resultSummary}` : ""}；目前共有 ${formatCompact(next.records.length)} 筆記錄`,
+        `同步完成${summary ? `：${summary}` : ""}；目前共有 ${formatCompact(next.records.length)} 筆記錄`,
       );
     } catch (error) {
-      setToast(error instanceof Error ? error.message : "同步失敗");
+      if (controller.signal.aborted) setToast("已取消同步");
+      else setSyncError(error instanceof Error ? error.message : "同步失敗");
     } finally {
+      syncAbortRef.current = null;
       setSyncing(false);
       setSyncingGame(null);
+      setSyncProgress(null);
       setSyncUrl("");
+    }
+  };
+
+  const updateItemIndex = async () => {
+    setUpdatingIndex(true);
+    try {
+      const response = await fetch("/api/metadata/update", { method: "POST" });
+      const json = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(json.error?.message ?? "無法更新道具索引");
+      setArchive(await fetchServiceArchive("index_refresh"));
+      if (json.unresolved > 0) {
+        setToast(`索引已更新，但仍有 ${json.unresolved} 筆找不到編號；新道具通常過幾天才會收錄`);
+      } else {
+        setToast(json.namesAdded > 0
+          ? `道具索引已更新，新增 ${json.namesAdded} 個名稱`
+          : "道具索引已是最新");
+      }
+    } catch (error) {
+      setToast(error instanceof Error ? error.message : "無法更新道具索引");
+    } finally {
+      setUpdatingIndex(false);
     }
   };
 
@@ -514,27 +593,19 @@ export default function GachaArchive() {
       return;
     }
 
-    let serialized: string;
-    try {
-      serialized = JSON.stringify(toUigf(scopedArchive), null, 2);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : "資料不完整，無法匯出 UIGF";
-      setToast(message);
-      if (status.available) reportClientError("export.validation_failed", error, target);
-      return;
-    }
-
     if (target === "all" && status.available && archive.source === "service") {
       window.location.assign("/api/export/uigf");
-      return;
+    } else {
+      downloadText(
+        `星塵檔案-UIGF-v4.2${filenameScope}-${new Date().toISOString().slice(0, 10)}.json`,
+        JSON.stringify(toUigf(scopedArchive), null, 2),
+        "application/json;charset=utf-8",
+      );
     }
-
-    downloadText(
-      `星塵檔案-UIGF-v4.2${filenameScope}-${new Date().toISOString().slice(0, 10)}.json`,
-      serialized,
-      "application/json;charset=utf-8",
-    );
-    setToast(`已匯出 ${scopeLabel} 的 UIGF`);
+    const missing = countMissingItemIds(scopedArchive.records);
+    setToast(missing
+      ? `已匯出 ${scopeLabel} 的 UIGF；其中 ${missing} 筆還沒有道具編號，部分工具可能無法匯入`
+      : `已匯出 ${scopeLabel} 的 UIGF`);
   };
 
   const exportCsv = () => {
@@ -551,6 +622,23 @@ export default function GachaArchive() {
       toCsv(archive.records),
       "text/csv;charset=utf-8",
     );
+  };
+
+  const importPrevious = async () => {
+    setImportingPrevious(true);
+    try {
+      const response = await fetch("/api/import/previous", { method: "POST" });
+      const json = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(json.error?.message ?? "無法帶入舊版記錄");
+      if (json.added > 0) setArchive(await fetchServiceArchive("import_refresh"));
+      setToast(json.added > 0
+        ? `已從 ${json.folders} 個舊版資料夾帶入 ${formatCompact(json.added)} 筆記錄`
+        : `已檢查 ${json.folders} 個舊版資料夾，沒有新的記錄`);
+    } catch (error) {
+      setToast(error instanceof Error ? error.message : "無法帶入舊版記錄");
+    } finally {
+      setImportingPrevious(false);
+    }
   };
 
   const shutdownService = async () => {
@@ -661,7 +749,7 @@ export default function GachaArchive() {
         <div className="hero-copy">
           <div className="hero-kicker">
             <span>{sourceLabel(archive.source)}</span>
-            <span>更新於 {formatRelativeTime(archive.updatedAt)}</span>
+            <span>{archive.records.length ? `更新於 ${formatRelativeTime(archive.updatedAt)}` : "尚未同步"}</span>
           </div>
           <h1>
             你的每一次相遇，<br />
@@ -714,6 +802,58 @@ export default function GachaArchive() {
             <p>{archiveLoadError}</p>
           </div>
           {status.available && <button onClick={downloadDiagnostics}>下載診斷日誌</button>}
+        </aside>
+      )}
+
+      {status.available && status.recovery && (
+        <aside className="demo-notice" role="alert">
+          <span className="demo-notice__mark" aria-hidden="true">!</span>
+          <div>
+            <strong>
+              {status.recovery.damagedFile ? "抽卡檔案損壞" : "找不到抽卡檔案"}，
+              {status.recovery.records ? "已改用先前的完好版本" : "而且沒有可用的備份"}
+            </strong>
+            <p>
+              {status.recovery.records
+                ? `現在使用的是 ${formatRelativeTime(new Date(Number(status.recovery.savedAt) * 1000).toISOString())} 更新的版本，共 ${formatCompact(status.recovery.records)} 筆。請再同步一次，補上之後的記錄。`
+                : "請重新同步、匯入先前匯出的 UIGF，或帶入舊版記錄。"}
+              {status.recovery.damagedFile
+                ? `損壞的檔案沒有刪除，保留在 ${status.recovery.damagedFile}。`
+                : "如果是想從頭開始，請關閉程式後刪除整個 local\\data 資料夾。"}
+            </p>
+          </div>
+        </aside>
+      )}
+
+      {status.available && !archiveLoadError && archive.source === "service" && !archive.records.length && (
+        <aside className="demo-notice">
+          <span className="demo-notice__mark" aria-hidden="true">始</span>
+          <div>
+            <strong>檔案館還是空的</strong>
+            <p>
+              在遊戲裡打開一次抽卡歷史頁面，再按「同步記錄」。如果用過舊版星塵檔案，
+              也可以把旁邊舊資料夾裡的記錄合併進來，舊資料夾不會被更動。
+            </p>
+          </div>
+          <button onClick={importPrevious} disabled={importingPrevious}>
+            {importingPrevious ? "讀取中…" : "帶入舊版記錄"}
+          </button>
+        </aside>
+      )}
+
+      {status.available && missingItemIds > 0 && (
+        <aside className="demo-notice">
+          <span className="demo-notice__mark" aria-hidden="true">新</span>
+          <div>
+            <strong>有 {missingItemIds} 筆原神記錄還沒有道具編號</strong>
+            <p>
+              多半是新版本剛推出的角色或武器，抽數與保底統計不受影響。更新索引會從 api.uigf.org
+              下載公開的道具名稱表，不會送出你的任何資料。
+            </p>
+          </div>
+          <button onClick={updateItemIndex} disabled={updatingIndex}>
+            {updatingIndex ? "更新中…" : "更新道具索引"}
+          </button>
         </aside>
       )}
 
@@ -809,22 +949,19 @@ export default function GachaArchive() {
             <div className="month-chart" role="img" aria-label="近七個月抽卡數量長條圖">
               {monthly.map((bucket) => (
                 <div className="month-column" key={bucket.key}>
-                  <div className="month-value">{bucket.total || ""}</div>
+                  <div className="month-value">{bucket.total}</div>
                   <div className="bar-track">
                     <div
                       className="bar-stack"
-                      style={{ height: `${Math.max(bucket.total ? 8 : 0, (bucket.total / maxMonth) * 100)}%` }}
+                      style={{ height: `${(bucket.total / maxMonth) * 100}%` }}
                     >
-                      {GAME_ORDER.map((game) => {
-                        const share = bucket.total ? (bucket.byGame[game] / bucket.total) * 100 : 0;
-                        return (
-                          <i
-                            key={game}
-                            style={{ height: `${share}%`, background: GAME_META[game].accent }}
-                            title={`${GAME_META[game].name}：${bucket.byGame[game]} 抽`}
-                          />
-                        );
-                      })}
+                      {GAME_ORDER.filter((game) => bucket.byGame[game] > 0).map((game) => (
+                        <i
+                          key={game}
+                          style={{ flexGrow: bucket.byGame[game], background: GAME_META[game].accent }}
+                          title={`${GAME_META[game].name}：${bucket.byGame[game]} 抽`}
+                        />
+                      ))}
                     </div>
                   </div>
                   <span>{bucket.label}</span>
@@ -848,13 +985,14 @@ export default function GachaArchive() {
               <div><h2>最近出金</h2><p>高稀有度相遇紀錄</p></div>
             </div>
           </div>
+          {!pityEvents.length && <div className="table-empty">尚無高稀有度記錄</div>}
           <div className="gold-list">
             {pityEvents.slice(0, 4).map(({ record, pity }) => (
               <div className="gold-row" key={`${record.game}:${record.uid}:${record.id}`}>
                 <GameMark game={record.game} />
                 <div>
-                  <strong>{record.name}</strong>
-                  <span>{getPoolLabel(record.game, record.gachaType)} · UID {maskUid(record.uid)} · {record.time.slice(0, 10)}</span>
+                  <strong>{getItemLabel(record).name}</strong>
+                  <span>{getRecordPoolLabel(record)} · UID {maskUid(record.uid)} · {record.time.slice(0, 10)}</span>
                 </div>
                 <div className="pity-ticket">
                   <strong>{pity}</strong>
@@ -874,8 +1012,9 @@ export default function GachaArchive() {
           </div>
           <span className="panel-note">依各卡池機制的參考上限</span>
         </div>
+        {!visiblePools.length && <div className="table-empty">同步或匯入後，這裡會顯示各卡池的保底進度</div>}
         <div className="pity-grid">
-          {poolSummaries.slice(0, 6).map((pool) => {
+          {visiblePools.map((pool) => {
             const percent = Math.min(100, (pool.current / pool.cap) * 100);
             return (
               <article className="pity-card" key={pool.key}>
@@ -897,13 +1036,21 @@ export default function GachaArchive() {
                   <span style={{ left: "82%" }} title="進度參考線" />
                 </div>
                 <div className="pity-card__foot">
-                  <span>{pool.latestHigh ? `上次：${pool.latestHigh.name}` : "尚未出金"}</span>
+                  <span>{pool.latestHigh ? `上次：${getItemLabel(pool.latestHigh).name}` : "尚未出金"}</span>
                   <span>距參考上限至多 {Math.max(0, pool.cap - pool.current)} 抽</span>
                 </div>
               </article>
             );
           })}
         </div>
+        {poolSummaries.length > POOL_PREVIEW_COUNT && (
+          <div className="table-footer">
+            <span>顯示 {visiblePools.length} / {poolSummaries.length} 個卡池</span>
+            <button onClick={() => setShowAllPools((shown) => !shown)}>
+              {showAllPools ? "只看抽數最多的卡池" : "顯示全部卡池"}
+            </button>
+          </div>
+        )}
       </section>
 
       <section className="panel records-panel">
@@ -962,7 +1109,7 @@ export default function GachaArchive() {
             </tbody>
           </table>
           {!filteredRecords.length && (
-            <div className="table-empty">找不到符合條件的記錄</div>
+            <div className="table-empty">{gameRecords.length ? "找不到符合條件的記錄" : "尚無記錄"}</div>
           )}
         </div>
         <div className="table-footer">
@@ -976,11 +1123,29 @@ export default function GachaArchive() {
       <footer>
         <div>
           <span className="brand-glyph" aria-hidden="true">✦</span>
-          <div><strong>星塵檔案</strong><p>非官方本機工具，與 HoYoverse／米哈遊無關。</p></div>
+          <div><strong>星塵檔案 v{APP_VERSION}</strong><p>非官方本機工具，與 HoYoverse／米哈遊無關。</p></div>
         </div>
         <div className="footer-links">
           <a href="https://uigf.org/zh/standards/uigf.html" target="_blank" rel="noreferrer">支援 UIGF v4.2 ↗</a>
           <span>資料預設只保留在本機</span>
+          {status.available && (
+            <button
+              onClick={importPrevious}
+              disabled={importingPrevious}
+              title="合併旁邊舊版星塵檔案資料夾裡的記錄；舊資料夾不會被更動"
+            >
+              {importingPrevious ? "讀取舊版中…" : "帶入舊版記錄"}
+            </button>
+          )}
+          {status.available && (
+            <button
+              onClick={updateItemIndex}
+              disabled={updatingIndex}
+              title="從 api.uigf.org 下載公開的原神道具名稱表；不會送出你的任何資料"
+            >
+              {updatingIndex ? "更新索引中…" : "更新道具索引"}
+            </button>
+          )}
           {status.available && <button onClick={downloadDiagnostics}>下載診斷記錄</button>}
           {status.available && (
             <button onClick={shutdownService}>
@@ -990,15 +1155,22 @@ export default function GachaArchive() {
         </div>
       </footer>
 
-      {syncOpen && (
-        <div className="modal-backdrop" role="presentation" onMouseDown={closeSyncModal}>
-          <section
-            className="sync-modal"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="sync-title"
-            onMouseDown={(event) => event.stopPropagation()}
-          >
+      <dialog
+        ref={syncDialogRef}
+        className="sync-modal"
+        aria-labelledby="sync-title"
+        onCancel={(event) => {
+          event.preventDefault();
+          closeSyncModal();
+        }}
+        onClose={() => setSyncOpen(false)}
+        onMouseDown={(event) => {
+          // The content fills the dialog, so only the backdrop hits the dialog itself.
+          if (event.target === event.currentTarget) closeSyncModal();
+        }}
+      >
+        {syncOpen && (
+          <div className="sync-modal__body">
             <button className="modal-close" onClick={closeSyncModal} aria-label="關閉同步視窗">×</button>
             <span className="modal-kicker">LOCAL SYNC</span>
             <h2 id="sync-title">把最新記錄收進檔案</h2>
@@ -1021,15 +1193,39 @@ export default function GachaArchive() {
                     <GameMark game={game} small />
                     <span>
                       <strong>{GAME_META[game].name}</strong>
-                      <small>{syncingGame === game ? "正在尋找並同步…" : "只找這款遊戲"}</small>
+                      <small>{syncingGame === game ? "同步中…" : "只找這款遊戲"}</small>
                     </span>
                   </button>
                 ))}
               </div>
-              <p className="visually-hidden" role="status" aria-live="polite">
-                {syncingGame ? `正在尋找並同步${GAME_META[syncingGame].name}` : ""}
-              </p>
+              <label className="full-scan">
+                <input
+                  type="checkbox"
+                  checked={fullScan}
+                  onChange={(event) => setFullScan(event.target.checked)}
+                  disabled={syncing}
+                />
+                <span>
+                  完整重新掃描
+                  <small>比對官方保留的全部記錄，補回以前漏掉的部分；需要較長時間</small>
+                </span>
+              </label>
             </div>
+
+            {syncing && (
+              <div className="sync-progress">
+                <p role="status" aria-live="polite">
+                  {syncProgress ? describeSyncProgress(syncProgress) : "正在開始同步…"}
+                </p>
+                <button onClick={() => syncAbortRef.current?.abort()}>取消</button>
+                <progress
+                  aria-label="已完成的卡池"
+                  max={syncProgress?.poolCount || 1}
+                  value={syncProgress?.poolIndex ? syncProgress.poolIndex - 1 : 0}
+                />
+              </div>
+            )}
+            {syncError && <p className="sync-error" role="alert">{syncError}</p>}
 
             <div className="sync-divider"><span>或手動貼入</span></div>
             <div className="manual-sync">
@@ -1067,9 +1263,9 @@ export default function GachaArchive() {
             {!status.available && (
               <p className="service-hint">這個預覽目前只能匯入檔案；請開啟下載包裡的「啟動星塵檔案」使用自動掃描。</p>
             )}
-          </section>
-        </div>
-      )}
+          </div>
+        )}
+      </dialog>
 
       {toast && <div className="toast" role="status">{toast}</div>}
     </main>
@@ -1077,13 +1273,14 @@ export default function GachaArchive() {
 }
 
 function RecordRow({ record }: { record: PullRecord }) {
+  const item = getItemLabel(record);
   return (
     <tr>
       <td><GameMark game={record.game} small /><span className="mobile-game-name">{GAME_META[record.game].name}</span></td>
       <td><time>{record.time.slice(0, 10)}<small>{record.time.slice(11, 16)}</small></time></td>
-      <td><strong>{record.name}</strong><small>{record.itemType}</small></td>
+      <td><strong>{item.name}</strong><small>{item.type}</small></td>
       <td><span className={`rarity rarity--${isHighRarity(record) ? "high" : isMidRarity(record) ? "mid" : "base"}`}>{getRarityLabel(record)}</span></td>
-      <td>{getPoolLabel(record.game, record.gachaType)}</td>
+      <td>{getRecordPoolLabel(record)}</td>
       <td><code>{maskUid(record.uid)}</code></td>
     </tr>
   );

@@ -9,7 +9,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = "Stop"
 
 $script:ServiceName = "StarDustArchive"
-$script:ServiceVersion = "1.1.1"
+$script:ServiceVersion = "1.2.0"
 $script:UigfVersion = "v4.2"
 $script:BindAddress = "127.0.0.1"
 $script:Port = 27183
@@ -28,7 +28,12 @@ $script:ProjectRoot = [IO.Path]::GetFullPath((Join-Path $script:ScriptRoot "..")
 $script:StaticRoot = [IO.Path]::GetFullPath((Join-Path $script:ProjectRoot "release\app"))
 $script:DataRoot = [IO.Path]::GetFullPath((Join-Path $script:ScriptRoot "data"))
 $script:ArchivePath = [IO.Path]::GetFullPath((Join-Path $script:DataRoot "archive.json"))
+$script:PreviousArchivePath = [IO.Path]::GetFullPath((Join-Path $script:DataRoot "archive.previous.json"))
+$script:ArchiveSealPath = [IO.Path]::GetFullPath((Join-Path $script:DataRoot "archive.seal"))
 $script:GenshinItemMapPath = [IO.Path]::GetFullPath((Join-Path $script:ScriptRoot "metadata\genshin-item-map.json"))
+$script:ItemDetailsPath = [IO.Path]::GetFullPath((Join-Path $script:ScriptRoot "metadata\item-details.json"))
+$script:GenshinItemMapUpdatePath = [IO.Path]::GetFullPath((Join-Path $script:DataRoot "metadata\genshin-item-map.json"))
+$script:GenshinItemMapUpdateUrl = "https://api.uigf.org/dict/genshin/all.json"
 $script:LogRoot = [IO.Path]::GetFullPath((Join-Path $script:DataRoot "logs"))
 $script:LogPath = [IO.Path]::GetFullPath((Join-Path $script:LogRoot "service.jsonl"))
 $script:MaxLogBytes = 2MB
@@ -41,8 +46,13 @@ $script:LastErrorCode = ""
 $script:LastDiagnosticId = ""
 $script:SessionId = [Guid]::NewGuid().ToString("N").Substring(0, 12)
 $script:GenshinItemMap = $null
+$script:ItemDetails = $null
 $script:RepairWarningLogged = $false
 $script:ArchiveStatisticsCache = $null
+$script:ArchiveCache = $null
+$script:ArchiveRecovery = $null
+$script:SyncClient = $null
+$script:LinkAccounts = @{}
 
 function New-DiagnosticId {
     return [Guid]::NewGuid().ToString("N").Substring(0, 12)
@@ -234,6 +244,24 @@ function Get-PublicErrorInfo {
     }
 }
 
+function Write-InternalErrorLog {
+    param(
+        [Parameter(Mandatory = $true)]$ErrorRecord,
+        [Parameter(Mandatory = $true)][string]$Operation,
+        [string]$DiagnosticId = "",
+        [string]$Game = ""
+    )
+
+    # Public errors already carry a specific code. Everything else reaches the
+    # user as a generic internal_error, so its type and location must be logged;
+    # otherwise a crash looks exactly like "no link found".
+    if ((Get-PublicErrorInfo -ErrorRecord $ErrorRecord).Code -ne "internal_error") { return }
+    Write-RunLog -Level Error -Event "internal.exception" -DiagnosticId $DiagnosticId -Game $Game -Code $ErrorRecord.Exception.GetType().Name -Message $ErrorRecord.Exception.Message -Details ([ordered]@{
+        operation = $Operation
+        stack = [string]$ErrorRecord.ScriptStackTrace
+    })
+}
+
 function Get-ObjectValue {
     param(
         $Object,
@@ -254,9 +282,9 @@ function Get-ObjectValue {
         return $Default
     }
 
-    $property = $Object.PSObject.Properties | Where-Object {
-        [string]::Equals($_.Name, $Name, [StringComparison]::OrdinalIgnoreCase)
-    } | Select-Object -First 1
+    # The property indexer is already case-insensitive. Filtering the collection
+    # through Where-Object here made loading a few thousand records take seconds.
+    $property = $Object.PSObject.Properties[$Name]
     if ($null -eq $property) {
         return $Default
     }
@@ -286,6 +314,35 @@ function ConvertTo-GenshinNameKey {
     return [regex]::Replace($value, '\s+', ' ')
 }
 
+function Read-GenshinItemMapFile {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $file = Get-Item -LiteralPath $Path
+    if (($file.Length -le 0) -or ($file.Length -gt 4MB)) { throw "Unexpected metadata size." }
+    $strictUtf8 = New-Object Text.UTF8Encoding -ArgumentList $false, $true
+    $document = $strictUtf8.GetString([IO.File]::ReadAllBytes($Path)) | ConvertFrom-Json
+    if ([int](Get-ObjectValue -Object $document -Name "schemaVersion" -Default 0) -ne 1) {
+        throw "Unsupported metadata schema."
+    }
+
+    $map = @{}
+    foreach ($entry in @((Get-ObjectValue -Object $document -Name "items" -Default @()))) {
+        if (($null -eq $entry) -or (@($entry).Count -lt 2)) { throw "Invalid metadata item." }
+        $itemId = [string]$entry[0]
+        if ($itemId -notmatch '^[0-9]+$') { throw "Invalid metadata item id." }
+        foreach ($name in @($entry[1])) {
+            $key = ConvertTo-GenshinNameKey -Name $name
+            if ([string]::IsNullOrWhiteSpace($key)) { continue }
+            if ($map.ContainsKey($key) -and (-not [string]::Equals([string]$map[$key], $itemId, [StringComparison]::Ordinal))) {
+                throw "Ambiguous metadata item name."
+            }
+            $map[$key] = $itemId
+        }
+    }
+    if ($map.Count -lt 300) { throw "Metadata item count is unexpectedly small." }
+    return $map
+}
+
 function Get-GenshinItemMap {
     if ($null -ne $script:GenshinItemMap) {
         return $script:GenshinItemMap
@@ -294,39 +351,25 @@ function Get-GenshinItemMap {
     if (-not (Test-Path -LiteralPath $script:GenshinItemMapPath -PathType Leaf)) {
         Throw-PublicError -Status 500 -Code "item_metadata_missing" -Message "原神道具索引遺失，請重新解壓縮完整發行包。"
     }
-    $file = Get-Item -LiteralPath $script:GenshinItemMapPath
-    if (($file.Length -le 0) -or ($file.Length -gt 2MB)) {
-        Throw-PublicError -Status 500 -Code "item_metadata_invalid" -Message "原神道具索引已損壞，請重新解壓縮完整發行包。"
-    }
-
     try {
-        $strictUtf8 = New-Object Text.UTF8Encoding -ArgumentList $false, $true
-        $document = $strictUtf8.GetString([IO.File]::ReadAllBytes($script:GenshinItemMapPath)) | ConvertFrom-Json
-        if ([int](Get-ObjectValue -Object $document -Name "schemaVersion" -Default 0) -ne 1) {
-            throw "Unsupported metadata schema."
-        }
-
-        $map = @{}
-        foreach ($entry in @((Get-ObjectValue -Object $document -Name "items" -Default @()))) {
-            if (($null -eq $entry) -or (@($entry).Count -lt 2)) { throw "Invalid metadata item." }
-            $itemId = [string]$entry[0]
-            if ($itemId -notmatch '^[0-9]+$') { throw "Invalid metadata item id." }
-            foreach ($name in @($entry[1])) {
-                $key = ConvertTo-GenshinNameKey -Name $name
-                if ([string]::IsNullOrWhiteSpace($key)) { continue }
-                if ($map.ContainsKey($key) -and (-not [string]::Equals([string]$map[$key], $itemId, [StringComparison]::Ordinal))) {
-                    throw "Ambiguous metadata item name."
-                }
-                $map[$key] = $itemId
-            }
-        }
-        if ($map.Count -lt 300) { throw "Metadata item count is unexpectedly small." }
-        $script:GenshinItemMap = $map
+        $map = Read-GenshinItemMapFile -Path $script:GenshinItemMapPath
     } catch {
-        $public = Get-PublicErrorInfo -ErrorRecord $_
-        if ($public.Code -ne "internal_error") { throw }
+        Write-InternalErrorLog -ErrorRecord $_ -Operation "item_metadata"
         Throw-PublicError -Status 500 -Code "item_metadata_invalid" -Message "原神道具索引無法讀取，請重新解壓縮完整發行包。"
     }
+
+    # A downloaded index only adds names. The reviewed one in the package wins.
+    if (Test-Path -LiteralPath $script:GenshinItemMapUpdatePath -PathType Leaf) {
+        try {
+            $update = Read-GenshinItemMapFile -Path $script:GenshinItemMapUpdatePath
+            foreach ($key in $update.Keys) {
+                if (-not $map.ContainsKey($key)) { $map[$key] = $update[$key] }
+            }
+        } catch {
+            Write-InternalErrorLog -ErrorRecord $_ -Operation "item_metadata_update"
+        }
+    }
+    $script:GenshinItemMap = $map
     return $script:GenshinItemMap
 }
 
@@ -388,19 +431,95 @@ function Repair-GenshinItemIds {
     }
 }
 
-function Assert-ArchiveExportable {
-    param([Parameter(Mandatory = $true)]$Archive)
+function ConvertTo-GenshinItemMapDocument {
+    param([Parameter(Mandatory = $true)]$Dictionary)
 
-    foreach ($game in @("hk4e", "hkrpg", "nap")) {
-        foreach ($account in @((Get-ObjectValue -Object $Archive -Name $game -Default @()))) {
-            foreach ($record in @((Get-ObjectValue -Object $account -Name "list" -Default @()))) {
-                $itemId = [string](Get-ObjectValue -Object $record -Name "item_id" -Default "")
-                if ([string]::IsNullOrWhiteSpace($itemId)) {
-                    Throw-PublicError -Status 409 -Code "incomplete_item_metadata" -Message "部分紀錄尚未補齊 UIGF 道具 ID；請更新星塵檔案並重新開啟後再匯出。"
-                }
+    # Input: one object per language, each mapping an item name to its id.
+    $namesById = @{}
+    $idByKey = @{}
+    $ambiguous = @{}
+    foreach ($language in $Dictionary.PSObject.Properties) {
+        if (($null -eq $language.Value) -or ($language.Value -isnot [System.Management.Automation.PSCustomObject])) { continue }
+        foreach ($item in $language.Value.PSObject.Properties) {
+            $itemId = [string]$item.Value
+            $key = ConvertTo-GenshinNameKey -Name $item.Name
+            if (($itemId -notmatch '^[0-9]{5,8}$') -or [string]::IsNullOrWhiteSpace($key) -or ($key.Length -gt 128)) { continue }
+            if ($idByKey.ContainsKey($key) -and ($idByKey[$key] -ne $itemId)) {
+                $ambiguous[$key] = $true
+                continue
             }
+            $idByKey[$key] = $itemId
+            if (-not $namesById.ContainsKey($itemId)) { $namesById[$itemId] = New-Object System.Collections.ArrayList }
+            if (-not $namesById[$itemId].Contains($item.Name)) { [void]$namesById[$itemId].Add($item.Name) }
         }
     }
+
+    $items = New-Object System.Collections.ArrayList
+    foreach ($itemId in @($namesById.Keys | Sort-Object { [long]$_ })) {
+        $names = @($namesById[$itemId] | Where-Object { -not $ambiguous.ContainsKey((ConvertTo-GenshinNameKey -Name $_)) })
+        if ($names.Count -gt 0) { [void]$items.Add(@($itemId, $names)) }
+    }
+    return [pscustomobject][ordered]@{
+        schemaVersion = 1
+        generatedAt = [DateTime]::UtcNow.ToString("yyyy-MM-dd")
+        source = [pscustomobject][ordered]@{ project = "UIGF-org/UIGF-API"; url = $script:GenshinItemMapUpdateUrl }
+        items = $items.ToArray()
+    }
+}
+
+function Update-GenshinItemMap {
+    param([string]$DiagnosticId = "")
+
+    # Runs only when the player presses the update button. It downloads one
+    # public file from a fixed address and sends nothing about the player.
+    $before = (Get-GenshinItemMap).Count
+    $client = New-PrivateHttpClient
+    try {
+        $response = Wait-HttpTask -Task $client.GetAsync($script:GenshinItemMapUpdateUrl)
+        try {
+            if ([int]$response.StatusCode -ne 200) { throw "Unexpected status $([int]$response.StatusCode)." }
+            $text = Wait-HttpTask -Task $response.Content.ReadAsStringAsync()
+        } finally {
+            $response.Dispose()
+        }
+        $document = ConvertTo-GenshinItemMapDocument -Dictionary ($text | ConvertFrom-Json)
+        $directory = Split-Path -Parent $script:GenshinItemMapUpdatePath
+        if (-not (Test-Path -LiteralPath $directory -PathType Container)) {
+            [void](New-Item -ItemType Directory -Path $directory -Force)
+        }
+        $temporaryPath = "$($script:GenshinItemMapUpdatePath).tmp"
+        [IO.File]::WriteAllText($temporaryPath, ($document | ConvertTo-Json -Compress -Depth 8), $script:Utf8NoBom)
+        try {
+            # Validate the file exactly as the next start will read it.
+            [void](Read-GenshinItemMapFile -Path $temporaryPath)
+            Move-Item -LiteralPath $temporaryPath -Destination $script:GenshinItemMapUpdatePath -Force
+        } finally {
+            if (Test-Path -LiteralPath $temporaryPath -PathType Leaf) { Remove-Item -LiteralPath $temporaryPath -Force }
+        }
+    } catch {
+        Write-InternalErrorLog -ErrorRecord $_ -Operation "item_metadata_download" -DiagnosticId $DiagnosticId
+        Throw-PublicError -Status 502 -Code "item_metadata_update_failed" -Message "無法更新道具索引，請檢查網路後再試。原有索引沒有變動。"
+    } finally {
+        $client.Dispose()
+    }
+
+    # Reload both, so stored records that lacked an id are repaired right away.
+    $script:GenshinItemMap = $null
+    $script:ArchiveCache = $null
+    $script:RepairWarningLogged = $false
+    $archive = Read-Archive
+    $unresolved = 0
+    foreach ($account in @($archive.hk4e)) {
+        foreach ($record in @($account.list)) {
+            if ([string]::IsNullOrWhiteSpace([string]$record.item_id)) { $unresolved++ }
+        }
+    }
+    $namesAdded = (Get-GenshinItemMap).Count - $before
+    Write-RunLog -Level Info -Event "item_metadata.updated" -DiagnosticId $DiagnosticId -Details ([ordered]@{
+        namesAdded = $namesAdded
+        unresolved = $unresolved
+    })
+    return [pscustomobject][ordered]@{ ok = $true; namesAdded = $namesAdded; unresolved = $unresolved }
 }
 
 function New-EmptyArchive {
@@ -417,6 +536,52 @@ function New-EmptyArchive {
     }
 }
 
+function ConvertTo-NapPoolType {
+    param([string]$Type)
+
+    # ZZZ's history page also uses these longer codes for the same pools.
+    switch ($Type) {
+        "1001" { return "1" }
+        "2001" { return "2" }
+        "3001" { return "3" }
+        "5001" { return "5" }
+        "12001" { return "102" }
+        "13001" { return "103" }
+        default { return $Type }
+    }
+}
+
+function Get-ItemDetails {
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet("hk4e", "hkrpg", "nap")][string]$Game,
+        [AllowEmptyString()][string]$ItemId
+    )
+
+    # UIGF only requires ids, and some tools export nothing else. This offline
+    # index supplies the category, rarity and name of such records.
+    if ($null -eq $script:ItemDetails) {
+        $details = @{}
+        try {
+            $document = [IO.File]::ReadAllText($script:ItemDetailsPath, $script:Utf8NoBom) | ConvertFrom-Json
+            foreach ($gameName in @("hk4e", "hkrpg", "nap")) {
+                foreach ($category in @($document.games.$gameName)) {
+                    foreach ($item in @($category.items)) {
+                        $details["$gameName|$($item[0])"] = [pscustomobject]@{
+                            Name = [string]$item[2]
+                            Type = [string]$category.type
+                            Rank = [string]$item[1]
+                        }
+                    }
+                }
+            }
+        } catch {
+            Write-InternalErrorLog -ErrorRecord $_ -Operation "metadata.details"
+        }
+        $script:ItemDetails = $details
+    }
+    return $script:ItemDetails["$Game|$ItemId"]
+}
+
 function ConvertTo-StandardRecord {
     param(
         [Parameter(Mandatory = $true)]$Record,
@@ -424,57 +589,86 @@ function ConvertTo-StandardRecord {
         [string]$FallbackGachaType = "unknown"
     )
 
-    $id = [string](Get-ObjectValue -Object $Record -Name "id" -Default "")
+    # This runs once for every stored record on each archive load, so read the
+    # fields in one pass. PowerShell hashtable keys are case-insensitive.
+    $fields = @{}
+    if ($Record -is [System.Collections.IDictionary]) {
+        foreach ($key in $Record.Keys) { $fields[[string]$key] = $Record[$key] }
+    } else {
+        foreach ($property in $Record.PSObject.Properties) { $fields[$property.Name] = $property.Value }
+    }
+
+    $id = [string]$fields["id"]
     if ([string]::IsNullOrWhiteSpace($id)) {
         Throw-PublicError -Status 400 -Code "invalid_uigf_record" -Message "匯入資料含有缺少 id 的抽卡紀錄。"
     }
 
-    $time = [string](Get-ObjectValue -Object $Record -Name "time" -Default "")
+    $time = [string]$fields["time"]
     if ([string]::IsNullOrWhiteSpace($time)) {
         Throw-PublicError -Status 400 -Code "invalid_uigf_record" -Message "匯入資料含有缺少 time 的抽卡紀錄。"
     }
 
-    $gachaType = [string](Get-ObjectValue -Object $Record -Name "gacha_type" -Default "")
-    $uigfGachaType = [string](Get-ObjectValue -Object $Record -Name "uigf_gacha_type" -Default "")
+    $gachaType = [string]$fields["gacha_type"]
+    $uigfGachaType = [string]$fields["uigf_gacha_type"]
     if ([string]::IsNullOrWhiteSpace($gachaType)) {
-        if (-not [string]::IsNullOrWhiteSpace($uigfGachaType)) {
-            $gachaType = $uigfGachaType
-        } else {
-            $gachaType = $FallbackGachaType
-        }
+        $gachaType = if (-not [string]::IsNullOrWhiteSpace($uigfGachaType)) { $uigfGachaType } else { $FallbackGachaType }
     }
     if ([string]::IsNullOrWhiteSpace($uigfGachaType)) {
         $uigfGachaType = $gachaType
     }
-
-    $name = [string](Get-ObjectValue -Object $Record -Name "name" -Default "")
-    if ([string]::IsNullOrWhiteSpace($name)) {
-        $name = [string](Get-ObjectValue -Object $Record -Name "item_name" -Default "未知項目")
+    if ($Game -eq "nap") {
+        $gachaType = ConvertTo-NapPoolType -Type $gachaType
     }
+
+    $itemId = [string]$fields["item_id"]
+    $name = [string]$fields["name"]
+    if ([string]::IsNullOrWhiteSpace($name)) { $name = ([string]$fields["item_name"]).Trim() }
+    $itemType = [string]$fields["item_type"]
+    $rankType = [string]$fields["rank_type"]
+    # Versions up to 1.1.1 stored made-up values for a record that came without
+    # them. Unknown fields now stay empty, so better data can still fill them.
+    if ($name -eq "未知項目") {
+        $name = ""
+        $itemType = ""
+        $rankType = ""
+    }
+    if (($name -eq "") -or ($itemType -eq "") -or ($rankType -eq "")) {
+        $details = Get-ItemDetails -Game $Game -ItemId $itemId
+        if ($null -ne $details) {
+            if ($name -eq "") { $name = $details.Name }
+            if ($itemType -eq "") { $itemType = $details.Type }
+            if ($rankType -eq "") { $rankType = $details.Rank }
+        }
+    }
+    $count = [string]$fields["count"]
 
     $normalized = [ordered]@{
         id = $id
-        item_id = [string](Get-ObjectValue -Object $Record -Name "item_id" -Default "")
+        item_id = $itemId
         name = $name
-        item_type = [string](Get-ObjectValue -Object $Record -Name "item_type" -Default "未知")
-        rank_type = [string](Get-ObjectValue -Object $Record -Name "rank_type" -Default "3")
-        count = [string](Get-ObjectValue -Object $Record -Name "count" -Default "1")
+        item_type = $itemType
+        rank_type = $rankType
+        count = if ($count -eq "") { "1" } else { $count }
         time = $time
         gacha_type = $gachaType
     }
 
     if ($Game -eq "hk4e") {
         $normalized["uigf_gacha_type"] = $uigfGachaType
+        # Lightrace Wish shares gacha_type 500 (and its pity) with Chronicled
+        # Wish; op_gacha_type 5001 is the only field that tells them apart.
+        if (([string]$fields["op_gacha_type"]) -eq "5001") {
+            $normalized["op_gacha_type"] = "5001"
+        }
     }
 
-    $gachaId = Get-ObjectValue -Object $Record -Name "gacha_id" -Default $null
-    if (($null -ne $gachaId) -and (-not [string]::IsNullOrWhiteSpace([string]$gachaId))) {
-        $normalized["gacha_id"] = [string]$gachaId
+    $gachaId = [string]$fields["gacha_id"]
+    if (-not [string]::IsNullOrWhiteSpace($gachaId)) {
+        $normalized["gacha_id"] = $gachaId
     }
 
-    $isUp = Get-ObjectValue -Object $Record -Name "is_up" -Default $null
-    if ($null -ne $isUp) {
-        $normalized["is_up"] = $isUp
+    if ($null -ne $fields["is_up"]) {
+        $normalized["is_up"] = $fields["is_up"]
     }
 
     return [pscustomobject]$normalized
@@ -483,13 +677,21 @@ function ConvertTo-StandardRecord {
 function Sort-RecordList {
     param([object[]]$Records)
 
-    if ($null -eq $Records) {
+    if (($null -eq $Records) -or ($Records.Count -eq 0)) {
         return @()
     }
-    return @($Records | Sort-Object -Property @(
-        @{ Expression = { [string](Get-ObjectValue -Object $_ -Name "time" -Default "") }; Ascending = $true },
-        @{ Expression = { [string](Get-ObjectValue -Object $_ -Name "id" -Default "") }; Ascending = $true }
-    ))
+    # A ten-pull shares one timestamp, so the numeric record id decides the order
+    # inside it. Padding keeps ids of different lengths in numeric order.
+    $keys = New-Object string[] $Records.Count
+    for ($index = 0; $index -lt $Records.Count; $index++) {
+        $record = $Records[$index]
+        $keys[$index] = ([string]$record.time) + "|" + ([string]$record.id).PadLeft(24, '0')
+    }
+    $sorted = [object[]]$Records.Clone()
+    # The casts matter: without them PowerShell picks the generic overload, which
+    # sorts a converted copy and leaves $sorted in its old order without an error.
+    [Array]::Sort([Array]$keys, [Array]$sorted, [Collections.IComparer][StringComparer]::Ordinal)
+    return $sorted
 }
 
 function ConvertTo-NormalizedArchive {
@@ -515,6 +717,8 @@ function ConvertTo-NormalizedArchive {
     }
 
     $result = New-EmptyArchive
+    $timestamp = [string](Get-ObjectValue -Object $info -Name "export_timestamp" -Default "")
+    if ($timestamp -match '^[0-9]{1,12}$') { $result.info.export_timestamp = $timestamp }
     foreach ($game in @("hk4e", "hkrpg", "nap")) {
         $rawAccounts = Get-ObjectValue -Object $Document -Name $game -Default @()
         if ($null -eq $rawAccounts) {
@@ -538,7 +742,7 @@ function ConvertTo-NormalizedArchive {
             }
 
             $records = New-Object System.Collections.ArrayList
-            $seenIds = @{}
+            $positions = @{}
             $rawList = Get-ObjectValue -Object $rawAccount -Name "list" -Default @()
             foreach ($rawRecord in @($rawList)) {
                 if ($null -eq $rawRecord) {
@@ -546,16 +750,10 @@ function ConvertTo-NormalizedArchive {
                 }
                 $record = ConvertTo-StandardRecord -Record $rawRecord -Game $game
                 $recordId = [string]$record.id
-                if ($seenIds.ContainsKey($recordId)) {
-                    for ($index = 0; $index -lt $records.Count; $index++) {
-                        if ([string]$records[$index].id -eq $recordId) {
-                            $records[$index] = $record
-                            break
-                        }
-                    }
+                if ($positions.ContainsKey($recordId)) {
+                    $records[[int]$positions[$recordId]] = $record
                 } else {
-                    $seenIds[$recordId] = $true
-                    [void]$records.Add($record)
+                    $positions[$recordId] = $records.Add($record)
                 }
             }
 
@@ -618,8 +816,25 @@ function Merge-UigfArchives {
                     $accountMaps[$game][$uid].lang = ConvertTo-NormalizedLanguage $account.lang
                 }
 
+                $records = $recordMaps[$game][$uid]
                 foreach ($record in @($account.list)) {
-                    $recordMaps[$game][$uid][[string]$record.id] = $record
+                    $recordId = [string]$record.id
+                    $stored = $records[$recordId]
+                    if (($null -ne $stored) -and (-not [object]::ReferenceEquals($stored, $record))) {
+                        # An imported file may hold nothing but ids for a pull that
+                        # is stored in full. Never trade a known value for a blank.
+                        foreach ($name in @("item_id", "name", "item_type", "rank_type", "op_gacha_type", "gacha_id", "is_up")) {
+                            $known = $stored.PSObject.Properties[$name]
+                            if (($null -eq $known) -or ([string]$known.Value -eq "")) { continue }
+                            $given = $record.PSObject.Properties[$name]
+                            if ($null -eq $given) {
+                                $record.PSObject.Properties.Add((New-Object Management.Automation.PSNoteProperty -ArgumentList $name, $known.Value))
+                            } elseif ([string]$given.Value -eq "") {
+                                $given.Value = $known.Value
+                            }
+                        }
+                    }
+                    $records[$recordId] = $record
                 }
             }
         }
@@ -707,10 +922,112 @@ function Get-ArchiveStatusStatistics {
     return $script:ArchiveStatisticsCache
 }
 
-function Save-Archive {
-    param([Parameter(Mandatory = $true)]$Archive)
+function Get-ArchiveFileStamp {
+    if (-not (Test-Path -LiteralPath $script:ArchivePath -PathType Leaf)) { return "" }
+    $file = Get-Item -LiteralPath $script:ArchivePath
+    return "{0}|{1}" -f $file.LastWriteTimeUtc.Ticks, $file.Length
+}
 
-    $Archive.info.export_timestamp = [string](Get-UnixTimestamp)
+function Set-ArchiveCache {
+    param(
+        [Parameter(Mandatory = $true)]$Archive,
+        [string]$Json = ""
+    )
+
+    # Only this service writes archive.json, and it answers one request at a
+    # time. The stamp still catches a file that was replaced by hand.
+    $script:ArchiveCache = [pscustomobject]@{
+        Stamp = Get-ArchiveFileStamp
+        Archive = $Archive
+        Json = $Json
+    }
+}
+
+function Get-ArchiveJson {
+    $archive = Read-Archive
+    if ([string]::IsNullOrEmpty([string]$script:ArchiveCache.Json)) {
+        $script:ArchiveCache.Json = $archive | ConvertTo-Json -Compress -Depth 32
+    }
+    return [string]$script:ArchiveCache.Json
+}
+
+function Get-ArchiveSeal {
+    param([Parameter(Mandatory = $true)][byte[]]$Bytes)
+
+    $algorithm = [Security.Cryptography.SHA256]::Create()
+    try {
+        return "$($script:ServiceVersion) $([BitConverter]::ToString($algorithm.ComputeHash($Bytes)))"
+    } finally {
+        $algorithm.Dispose()
+    }
+}
+
+function Save-ArchiveSeal {
+    param([Parameter(Mandatory = $true)][string]$Json)
+
+    # Without a seal the next start checks everything, so records that still wait
+    # for an item id get another chance.
+    try {
+        if ($Json.Contains('"item_id":""')) {
+            [IO.File]::Delete($script:ArchiveSealPath)
+        } else {
+            [IO.File]::WriteAllText($script:ArchiveSealPath, (Get-ArchiveSeal -Bytes $script:Utf8NoBom.GetBytes($Json)))
+        }
+    } catch {
+        Write-RunLog -Level Warning -Event "archive.seal.failed" -Code $_.Exception.GetType().Name -Message $_.Exception.Message
+    }
+}
+
+function Test-ArchiveSeal {
+    param([Parameter(Mandatory = $true)][byte[]]$Bytes)
+
+    # Checking every record again is most of the start-up time. A file that is
+    # byte for byte what this version saved last does not need it.
+    try {
+        return ([IO.File]::ReadAllText($script:ArchiveSealPath) -ceq (Get-ArchiveSeal -Bytes $Bytes))
+    } catch {
+        return $false
+    }
+}
+
+function Move-ArchiveIntoPlace {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    # At any moment archive.json or archive.previous.json is complete, and
+    # Read-Archive uses the second when a crash leaves the first one missing.
+    $problem = $null
+    for ($attempt = 1; $attempt -le 10; $attempt++) {
+        try {
+            if (-not (Test-Path -LiteralPath $script:ArchivePath -PathType Leaf)) {
+                Move-Item -LiteralPath $Path -Destination $script:ArchivePath
+                return
+            }
+            try {
+                [IO.File]::Replace($Path, $script:ArchivePath, $script:PreviousArchivePath, $true)
+            } catch {
+                # A read-only file, or a drive that cannot replace in one step.
+                Copy-Item -LiteralPath $script:ArchivePath -Destination $script:PreviousArchivePath -Force
+                Move-Item -LiteralPath $Path -Destination $script:ArchivePath -Force
+            }
+            return
+        } catch {
+            # A virus scanner or a cloud client may hold the file for a moment.
+            $problem = $_
+            Start-Sleep -Milliseconds 200
+        }
+    }
+    Write-InternalErrorLog -ErrorRecord $problem -Operation "archive.write"
+    Throw-PublicError -Status 500 -Code "archive_unwritable" -Message "無法寫入 local\data\archive.json，檔案可能正被其他程式使用。這次的變更沒有存檔，原有記錄沒有受影響；請稍候再試一次。"
+}
+
+function Save-Archive {
+    param(
+        [Parameter(Mandatory = $true)]$Archive,
+        [switch]$KeepTime
+    )
+
+    # The page shows this time as the last update of the records.
+    if (-not $KeepTime) { $Archive.info.export_timestamp = [string](Get-UnixTimestamp) }
     $Archive.info.export_app = $script:ServiceName
     $Archive.info.export_app_version = $script:ServiceVersion
     $Archive.info.version = $script:UigfVersion
@@ -719,35 +1036,44 @@ function Save-Archive {
         [void](New-Item -ItemType Directory -Path $script:DataRoot -Force)
     }
 
-    $json = $Archive | ConvertTo-Json -Depth 32
-    $bytes = $script:Utf8NoBom.GetByteCount($json)
-    if ($bytes -gt $script:MaxArchiveBytes) {
+    # Compact JSON is a quarter of the size and loads twice as fast. The export
+    # keeps line breaks for people who open it.
+    $json = $Archive | ConvertTo-Json -Compress -Depth 32
+    $bytes = $script:Utf8NoBom.GetBytes($json)
+    if ($bytes.Length -gt $script:MaxArchiveBytes) {
         Throw-PublicError -Status 413 -Code "archive_too_large" -Message "本機檔案已超過安全大小上限，請先匯出備份並整理資料。"
     }
 
     $temporaryPath = Join-Path $script:DataRoot ("archive.{0}.tmp" -f [Guid]::NewGuid().ToString("N"))
     try {
-        [IO.File]::WriteAllText($temporaryPath, $json, $script:Utf8NoBom)
-        if (Test-Path -LiteralPath $script:ArchivePath -PathType Leaf) {
-            try {
-                [IO.File]::Replace($temporaryPath, $script:ArchivePath, $null, $true)
-            } catch {
-                Move-Item -LiteralPath $temporaryPath -Destination $script:ArchivePath -Force
-            }
-        } else {
-            Move-Item -LiteralPath $temporaryPath -Destination $script:ArchivePath -Force
+        $stream = [IO.File]::Create($temporaryPath)
+        try {
+            $stream.Write($bytes, 0, $bytes.Length)
+            # Without this, a power cut can leave an empty file under the new name.
+            $stream.Flush($true)
+        } finally {
+            $stream.Dispose()
         }
+        Move-ArchiveIntoPlace -Path $temporaryPath
     } finally {
         if (Test-Path -LiteralPath $temporaryPath -PathType Leaf) {
             Remove-Item -LiteralPath $temporaryPath -Force
         }
     }
 
+    Save-ArchiveSeal -Json $json
+
     # Do not publish new statistics until the atomic archive write succeeded.
     [void](Update-ArchiveStatisticsCache -Archive $Archive)
+    Set-ArchiveCache -Archive $Archive -Json $json
 }
 
-function New-ArchiveRepairBackup {
+function New-ArchiveBackup {
+    param(
+        [Parameter(Mandatory = $true)][ValidatePattern('^[a-z0-9][a-z0-9.-]{0,63}$')][string]$Reason,
+        [switch]$Move
+    )
+
     if (-not (Test-Path -LiteralPath $script:ArchivePath -PathType Leaf)) { return "" }
 
     $backupRoot = [IO.Path]::GetFullPath((Join-Path $script:DataRoot "backups"))
@@ -759,21 +1085,100 @@ function New-ArchiveRepairBackup {
         [void](New-Item -ItemType Directory -Path $backupRoot -Force)
     }
 
-    $fileName = "archive.before-item-id-repair-{0}-{1}.json" -f [DateTime]::UtcNow.ToString("yyyyMMdd-HHmmss"), [Guid]::NewGuid().ToString("N").Substring(0, 8)
+    $fileName = "archive.{0}-{1}-{2}.json" -f $Reason, [DateTime]::UtcNow.ToString("yyyyMMdd-HHmmss"), [Guid]::NewGuid().ToString("N").Substring(0, 8)
     $backupPath = [IO.Path]::GetFullPath((Join-Path $backupRoot $fileName))
     $backupBoundary = $backupRoot.TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
     if (-not $backupPath.StartsWith($backupBoundary, [StringComparison]::OrdinalIgnoreCase)) {
         throw "Unsafe archive backup file path."
     }
-    Copy-Item -LiteralPath $script:ArchivePath -Destination $backupPath
+    if ($Move) {
+        Move-Item -LiteralPath $script:ArchivePath -Destination $backupPath
+    } else {
+        Copy-Item -LiteralPath $script:ArchivePath -Destination $backupPath
+    }
     return $backupPath
+}
+
+function ConvertFrom-ArchiveBytes {
+    param([Parameter(Mandatory = $true)][AllowEmptyCollection()][byte[]]$Bytes)
+
+    # A StreamReader also skips the byte order mark some editors add.
+    $reader = New-Object IO.StreamReader -ArgumentList (New-Object IO.MemoryStream -ArgumentList (, $Bytes)), ([Text.Encoding]::UTF8)
+    $text = $reader.ReadToEnd()
+    $document = $null
+    try {
+        $document = $text | ConvertFrom-Json
+    } catch {
+        # Any other error, such as too little memory, says nothing about the file.
+        if ($_.Exception -isnot [ArgumentException]) { throw }
+    }
+    if ($document -isnot [Management.Automation.PSCustomObject]) {
+        Throw-PublicError -Status 500 -Code "invalid_uigf" -Message "檔案內容不是有效的 JSON。"
+    }
+    return [pscustomobject]@{ Text = $text; Document = $document }
+}
+
+function Test-ArchiveDamage {
+    param([Parameter(Mandatory = $true)]$ErrorRecord, $Document)
+
+    # Only content that cannot be an archive counts. A locked file, a file from a
+    # newer version or a mistake in this program must never set data aside.
+    $code = (Get-PublicErrorInfo -ErrorRecord $ErrorRecord).Code
+    if ($code -eq "unsupported_uigf") {
+        $version = [string](Get-ObjectValue -Object (Get-ObjectValue -Object $Document -Name "info") -Name "version" -Default "")
+        return ($version -notmatch '^v(?:[5-9]|[1-9][0-9]+)\.')
+    }
+    return ($code -in @("invalid_uigf", "invalid_uigf_account", "invalid_uigf_record"))
+}
+
+function Restore-ArchiveCopy {
+    # Refusing to start would lock the player out of everything that is still
+    # fine, so the newest readable copy takes over. A damaged file is kept, and
+    # moved away first: saving would make it the previous version otherwise.
+    $damagedPath = New-ArchiveBackup -Reason "damaged" -Move
+    $copies = @(
+        Get-ChildItem -LiteralPath $script:DataRoot -Filter "archive.previous.json" -File
+        Get-ChildItem -LiteralPath (Join-Path $script:DataRoot "backups") -Filter "archive.before-*.json" -File -ErrorAction SilentlyContinue
+    )
+    $archive = $null
+    $source = ""
+    # Backups keep the time of the file they were copied from.
+    foreach ($copy in @($copies | Sort-Object LastWriteTimeUtc -Descending)) {
+        try {
+            $candidate = ConvertTo-NormalizedArchive -Document (ConvertFrom-ArchiveBytes -Bytes ([IO.File]::ReadAllBytes($copy.FullName))).Document
+        } catch {
+            continue
+        }
+        if ((Get-ArchiveStatistics -Archive $candidate).records -eq 0) { continue }
+        $archive = (Repair-GenshinItemIds -Archive $candidate).Archive
+        $source = $copy.Name
+        break
+    }
+    if ($null -eq $archive) { $archive = New-EmptyArchive }
+    Save-Archive -Archive $archive -KeepTime
+    if (($damagedPath -eq "") -and ($source -eq "")) { return $archive }
+    $script:ArchiveRecovery = [pscustomobject][ordered]@{
+        records = (Get-ArchiveStatistics -Archive $archive).records
+        savedAt = [string]$archive.info.export_timestamp
+        damagedFile = if ($damagedPath -eq "") { "" } else { "local\data\backups\$(Split-Path -Leaf $damagedPath)" }
+    }
+    Write-RunLog -Level Warning -Event "archive.recovered" -Code $(if ($damagedPath -eq "") { "archive_missing" } else { "archive_damaged" }) -Details ([ordered]@{
+        restoredFrom = $source
+        records = $script:ArchiveRecovery.records
+    })
+    return $archive
 }
 
 function Read-Archive {
     if (-not (Test-Path -LiteralPath $script:ArchivePath -PathType Leaf)) {
+        if (Test-Path -LiteralPath $script:PreviousArchivePath -PathType Leaf) { return Restore-ArchiveCopy }
         $empty = New-EmptyArchive
         Save-Archive -Archive $empty
         return $empty
+    }
+
+    if (($null -ne $script:ArchiveCache) -and ($script:ArchiveCache.Stamp -eq (Get-ArchiveFileStamp))) {
+        return $script:ArchiveCache.Archive
     }
 
     $file = Get-Item -LiteralPath $script:ArchivePath
@@ -782,20 +1187,48 @@ function Read-Archive {
     }
 
     try {
-        $text = [IO.File]::ReadAllText($script:ArchivePath, [Text.Encoding]::UTF8)
-        $document = $text | ConvertFrom-Json
+        $bytes = [IO.File]::ReadAllBytes($script:ArchivePath)
     } catch {
-        Throw-PublicError -Status 500 -Code "archive_corrupt" -Message "本機 archive.json 無法讀取；請先備份檔案後再修復或更換。"
+        Write-InternalErrorLog -ErrorRecord $_ -Operation "archive.read"
+        Throw-PublicError -Status 500 -Code "archive_unreadable" -Message "無法讀取 local\data\archive.json，檔案可能正被其他程式使用。請稍候再試；檔案沒有被更動。"
     }
-    $archive = ConvertTo-NormalizedArchive -Document $document
+    $document = $null
+    try {
+        $content = ConvertFrom-ArchiveBytes -Bytes $bytes
+        $text = $content.Text
+        $document = $content.Document
+        if (Test-ArchiveSeal -Bytes $bytes) {
+            [void](Update-ArchiveStatisticsCache -Archive $document)
+            Set-ArchiveCache -Archive $document -Json $text
+            return $document
+        }
+        $archive = ConvertTo-NormalizedArchive -Document $document
+    } catch {
+        if (-not (Test-ArchiveDamage -ErrorRecord $_ -Document $document)) { throw }
+        return Restore-ArchiveCopy
+    }
+
+    # Keep one untouched copy the first time a different version opens this file.
+    $writtenBy = [string](Get-ObjectValue -Object (Get-ObjectValue -Object $document -Name "info") -Name "export_app_version" -Default "")
+    $statistics = Get-ArchiveStatistics -Archive $archive
+    $isUpgrade = ($writtenBy -ne $script:ServiceVersion) -and ([int]$statistics.records -gt 0)
+
     $repair = Repair-GenshinItemIds -Archive $archive
-    if ([int]$repair.Repaired -gt 0) {
-        [void](New-ArchiveRepairBackup)
-        Save-Archive -Archive $repair.Archive
-        Write-RunLog -Level Info -Event "archive.item_ids.repaired" -Details ([ordered]@{
+    if ($isUpgrade -or ([int]$repair.Repaired -gt 0)) {
+        $reason = if ($isUpgrade) { "v$($script:ServiceVersion)" } else { "item-id-repair" }
+        [void](New-ArchiveBackup -Reason "before-$reason")
+        Save-Archive -Archive $repair.Archive -KeepTime
+        Write-RunLog -Level Info -Event "archive.migrated" -Details ([ordered]@{
+            reason = $reason
+            records = [int]$statistics.records
             repaired = [int]$repair.Repaired
             unresolved = [int]$repair.Unresolved
         })
+    } else {
+        [void](Update-ArchiveStatisticsCache -Archive $repair.Archive)
+        $json = $repair.Archive | ConvertTo-Json -Compress -Depth 32
+        if ($json -ceq $text) { Save-ArchiveSeal -Json $json }
+        Set-ArchiveCache -Archive $repair.Archive -Json $json
     }
     if (([int]$repair.Unresolved -gt 0) -and (-not $script:RepairWarningLogged)) {
         $script:RepairWarningLogged = $true
@@ -803,7 +1236,6 @@ function Read-Archive {
             unresolved = [int]$repair.Unresolved
         })
     }
-    [void](Update-ArchiveStatisticsCache -Archive $repair.Archive)
     return $repair.Archive
 }
 
@@ -824,9 +1256,11 @@ function Get-HttpStatusReason {
         403 { return "Forbidden" }
         404 { return "Not Found" }
         405 { return "Method Not Allowed" }
+        409 { return "Conflict" }
         413 { return "Payload Too Large" }
         415 { return "Unsupported Media Type" }
         429 { return "Too Many Requests" }
+        499 { return "Client Closed Request" }
         500 { return "Internal Server Error" }
         502 { return "Bad Gateway" }
         503 { return "Service Unavailable" }
@@ -854,7 +1288,8 @@ function Write-HttpResponseHead {
     $builder = New-Object Text.StringBuilder
     [void]$builder.Append("HTTP/1.1 $Status $(Get-HttpStatusReason -Status $Status)`r`n")
     [void]$builder.Append("Content-Type: $ContentType`r`n")
-    [void]$builder.Append("Content-Length: $ContentLength`r`n")
+    # A negative length marks a stream: its body ends when the connection closes.
+    if ($ContentLength -ge 0) { [void]$builder.Append("Content-Length: $ContentLength`r`n") }
     [void]$builder.Append("Connection: close`r`n")
     [void]$builder.Append("X-Content-Type-Options: nosniff`r`n")
     [void]$builder.Append("Referrer-Policy: no-referrer`r`n")
@@ -1110,7 +1545,7 @@ function Write-JsonResponse {
     Write-ResponseBytes -Context $Context -Status $Status -ContentType "application/json; charset=utf-8" -Bytes $bytes -NoStore
 }
 
-function Write-ErrorResponse {
+function Register-RequestFailure {
     param(
         [Parameter(Mandatory = $true)]$Context,
         [Parameter(Mandatory = $true)]$Info
@@ -1119,14 +1554,16 @@ function Write-ErrorResponse {
     $diagnosticId = [string](Get-ObjectValue -Object $Context -Name "DiagnosticId" -Default "")
     $requestUrl = Get-ObjectValue -Object $Context.Request -Name "Url" -Default $null
     $requestPath = if ($null -ne $requestUrl) { [string]$requestUrl.AbsolutePath } else { "unknown" }
-    $script:LastErrorCode = [string]$Info.Code
-    $script:LastDiagnosticId = $diagnosticId
+    if ([string]$Info.Code -ne "sync_cancelled") {
+        $script:LastErrorCode = [string]$Info.Code
+        $script:LastDiagnosticId = $diagnosticId
+    }
     Write-RunLog -Level Warning -Event "http.api.failed" -DiagnosticId $diagnosticId -Code ([string]$Info.Code) -Message ([string]$Info.Message) -Details ([ordered]@{
         method = [string]$Context.Request.HttpMethod
         route = $requestPath
         status = [int]$Info.Status
     })
-    $payload = [pscustomobject][ordered]@{
+    return [pscustomobject][ordered]@{
         ok = $false
         diagnosticId = $diagnosticId
         error = [pscustomobject][ordered]@{
@@ -1134,10 +1571,132 @@ function Write-ErrorResponse {
             message = [string]$Info.Message
         }
     }
+}
+
+function Write-ErrorResponse {
+    param(
+        [Parameter(Mandatory = $true)]$Context,
+        [Parameter(Mandatory = $true)]$Info
+    )
+
+    $payload = Register-RequestFailure -Context $Context -Info $Info
     try {
         Write-JsonResponse -Context $Context -Value $payload -Status ([int]$Info.Status)
     } catch {
         Close-HttpContext -Context $Context
+    }
+}
+
+function Write-SyncStreamEvent {
+    param([Parameter(Mandatory = $true)]$Value)
+
+    $context = $script:SyncClient.Context
+    $bytes = $script:Utf8NoBom.GetBytes(($Value | ConvertTo-Json -Compress -Depth 16) + "`n")
+    try {
+        $context.Stream.Write($bytes, 0, $bytes.Length)
+        $context.Stream.Flush()
+    } catch {
+        Throw-PublicError -Status 499 -Code "sync_cancelled" -Message "同步已取消，本次沒有寫入任何記錄。"
+    }
+}
+
+function Send-SyncProgress {
+    param([Parameter(Mandatory = $true)][System.Collections.IDictionary]$Details)
+
+    if (($null -eq $script:SyncClient) -or (-not $script:SyncClient.Streaming)) { return }
+    $entry = [ordered]@{ type = "progress" }
+    foreach ($key in $Details.Keys) { $entry[[string]$key] = $Details[$key] }
+    Write-SyncStreamEvent -Value ([pscustomobject]$entry)
+}
+
+function Assert-SyncClientConnected {
+    # The page drops its connection when the player cancels, reloads, or closes
+    # the window. A readable socket without data means exactly that.
+    if ($null -eq $script:SyncClient) { return }
+    $closed = $false
+    try {
+        $socket = $script:SyncClient.Context.Client.Client
+        $closed = $socket.Poll(0, [Net.Sockets.SelectMode]::SelectRead) -and ($socket.Available -eq 0)
+    } catch {
+        $closed = $true
+    }
+    if ($closed) {
+        Throw-PublicError -Status 499 -Code "sync_cancelled" -Message "同步已取消，本次沒有寫入任何記錄。"
+    }
+}
+
+function Wait-SyncDelay {
+    param([Parameter(Mandatory = $true)][int]$Milliseconds)
+
+    $remaining = $Milliseconds
+    while ($remaining -gt 0) {
+        Assert-SyncClientConnected
+        $slice = [Math]::Min(250, $remaining)
+        Start-Sleep -Milliseconds $slice
+        $remaining -= $slice
+    }
+}
+
+function Invoke-SyncRequest {
+    param([Parameter(Mandatory = $true)]$Context)
+
+    $body = Read-RequestJson -Request $Context.Request -MaximumBytes $script:MaxSyncBodyBytes
+    $base = Read-Archive
+    # A first sync can take minutes, so the page asks for one JSON line per step.
+    # Other callers still get a single JSON document.
+    $streaming = ([string]$Context.Request.Headers["Accept"]) -match '(?i)application/x-ndjson'
+    $script:SyncClient = [pscustomobject]@{ Context = $Context; Streaming = $streaming }
+    try {
+        if ($streaming) {
+            Write-HttpResponseHead -Context $Context -Status 200 -ContentType "application/x-ndjson; charset=utf-8" -ContentLength -1 -ExtraHeaders ([ordered]@{ "Cache-Control" = "no-store" })
+            $Context.Stream.Flush()
+        }
+        $sync = Invoke-ArchiveSync -Body $body -BaseArchive $base -DiagnosticId ([string]$Context.DiagnosticId)
+        # Saved even without new records: the archive is now known to be up to date.
+        Save-Archive -Archive $sync.Archive
+        $added = 0
+        foreach ($item in @($sync.Results)) { $added += [int]$item.added }
+        $payload = [ordered]@{
+            ok = $true
+            diagnosticId = [string]$sync.DiagnosticId
+            added = $added
+            results = @($sync.Results)
+            archive = Get-ArchiveStatistics -Archive $sync.Archive
+        }
+        if (-not $streaming) {
+            Write-JsonResponse -Context $Context -Value ([pscustomobject]$payload)
+            return
+        }
+        $payload.Insert(0, "type", "result")
+        try {
+            Write-SyncStreamEvent -Value ([pscustomobject]$payload)
+        } catch {
+            # The records are already saved; the page reads them on its next load.
+        }
+        Write-RunLog -Level Info -Event "http.api.completed" -DiagnosticId ([string]$Context.DiagnosticId) -Details ([ordered]@{
+            method = "POST"
+            route = "/api/sync"
+            status = 200
+        })
+        Close-HttpContext -Context $Context
+    } catch {
+        if (-not $streaming) { throw }
+        # The 200 header is already sent, so the failure is the last line.
+        Write-InternalErrorLog -ErrorRecord $_ -Operation "sync" -DiagnosticId ([string]$Context.DiagnosticId)
+        $failure = Register-RequestFailure -Context $Context -Info (Get-PublicErrorInfo -ErrorRecord $_)
+        try {
+            Write-SyncStreamEvent -Value ([pscustomobject][ordered]@{
+                type = "error"
+                ok = $false
+                diagnosticId = $failure.diagnosticId
+                error = $failure.error
+            })
+        } catch {
+            # Nobody is listening any more.
+        }
+        Close-HttpContext -Context $Context
+    } finally {
+        $script:SyncClient = $null
     }
 }
 
@@ -1212,6 +1771,9 @@ function Write-StaticFile {
     $headers = [ordered]@{}
     if ([IO.Path]::GetFileName($fullPath) -eq "index.html") {
         $headers["Cache-Control"] = "no-cache"
+        # The page only ever needs its own files and this service. No other site
+        # may show it in a frame and trick the user into pressing its buttons.
+        $headers["Content-Security-Policy"] = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
     } else {
         $headers["Cache-Control"] = "public, max-age=3600"
     }
@@ -1230,6 +1792,29 @@ function Write-StaticFile {
     } finally {
         Close-HttpContext -Context $Context
     }
+}
+
+function Get-ExportDocument {
+    param([Parameter(Mandatory = $true)]$Archive)
+
+    # UIGF lets these fields be absent, but not empty.
+    $optional = @("name", "item_type", "rank_type")
+    $export = New-EmptyArchive
+    foreach ($game in @("hk4e", "hkrpg", "nap")) {
+        $export.$game = @(foreach ($account in @($Archive.$game)) {
+            $records = @(foreach ($record in @($account.list)) {
+                if (($record.name -ne "") -and ($record.item_type -ne "") -and ($record.rank_type -ne "")) { $record; continue }
+                $known = [ordered]@{}
+                foreach ($property in $record.PSObject.Properties) {
+                    if (($property.Name -in $optional) -and ($property.Value -eq "")) { continue }
+                    $known[$property.Name] = $property.Value
+                }
+                [pscustomobject]$known
+            })
+            [pscustomobject][ordered]@{ uid = $account.uid; timezone = $account.timezone; lang = $account.lang; list = $records }
+        })
+    }
+    return $export
 }
 
 function ConvertTo-CsvField {
@@ -1256,25 +1841,141 @@ function Convert-ArchiveToCsvBytes {
     [void]$builder.AppendLine("game,uid,time,pool,uigf_pool,rank,name,item_type,item_id,count,id")
     foreach ($game in @("hk4e", "hkrpg", "nap")) {
         foreach ($account in @($Archive.$game)) {
+            $prefix = (ConvertTo-CsvField $game) + "," + (ConvertTo-CsvField ([string]$account.uid) -ExcelNumericText)
             foreach ($record in @($account.list)) {
+                $uigfPool = $record.PSObject.Properties["uigf_gacha_type"]
                 $values = @(
-                    (ConvertTo-CsvField $game),
-                    (ConvertTo-CsvField ([string]$account.uid) -ExcelNumericText),
-                    (ConvertTo-CsvField ([string]$record.time)),
-                    (ConvertTo-CsvField ([string]$record.gacha_type)),
-                    (ConvertTo-CsvField ([string](Get-ObjectValue -Object $record -Name "uigf_gacha_type" -Default $record.gacha_type))),
-                    (ConvertTo-CsvField ([string]$record.rank_type)),
-                    (ConvertTo-CsvField ([string]$record.name)),
-                    (ConvertTo-CsvField ([string]$record.item_type)),
-                    (ConvertTo-CsvField ([string]$record.item_id) -ExcelNumericText),
-                    (ConvertTo-CsvField ([string]$record.count)),
-                    (ConvertTo-CsvField ([string]$record.id) -ExcelNumericText)
+                    $prefix,
+                    (ConvertTo-CsvField $record.time),
+                    (ConvertTo-CsvField $record.gacha_type),
+                    (ConvertTo-CsvField $(if ($null -ne $uigfPool) { $uigfPool.Value } else { $record.gacha_type })),
+                    (ConvertTo-CsvField $record.rank_type),
+                    (ConvertTo-CsvField $record.name),
+                    (ConvertTo-CsvField $record.item_type),
+                    (ConvertTo-CsvField $record.item_id -ExcelNumericText),
+                    (ConvertTo-CsvField $record.count),
+                    (ConvertTo-CsvField $record.id -ExcelNumericText)
                 )
                 [void]$builder.AppendLine(($values -join ','))
             }
         }
     }
     return ,$script:Utf8WithBom.GetBytes($builder.ToString())
+}
+
+function Import-ArchiveDocument {
+    param(
+        [Parameter(Mandatory = $true)]$Document,
+        [string]$DiagnosticId = "",
+        [string]$Source = "file"
+    )
+
+    # Genshin items the index does not know yet are kept without an id and
+    # repaired later; one of them must not block a whole backup.
+    $repair = Repair-GenshinItemIds -Archive (ConvertTo-NormalizedArchive -Document $Document)
+    $base = Read-Archive
+    $merge = Merge-UigfArchives -Base $base -Incoming $repair.Archive
+    # The page cannot undo an import, for example of somebody else's file.
+    if ((Get-ArchiveStatistics -Archive $base).records -gt 0) {
+        $backup = New-ArchiveBackup -Reason "before-import"
+        Get-ChildItem -LiteralPath (Split-Path -Parent $backup) -Filter "archive.before-import-*.json" -File |
+            Sort-Object Name -Descending | Select-Object -Skip 10 | Remove-Item -Force
+    }
+    Save-Archive -Archive $merge.Archive
+    Write-RunLog -Level Info -Event "archive.import.completed" -DiagnosticId $DiagnosticId -Details ([ordered]@{
+        source = $Source
+        added = [int]$merge.Added
+        total = [int]$merge.Total
+        unresolved = [int]$repair.Unresolved
+    })
+    return [ordered]@{
+        ok = $true
+        added = [int]$merge.Added
+        addedByGame = $merge.AddedByGame
+        total = [int]$merge.Total
+        unresolved = [int]$repair.Unresolved
+        archive = Get-ArchiveStatistics -Archive $merge.Archive
+    }
+}
+
+function Find-PreviousArchives {
+    # Every release is unpacked into a folder of its own and starts empty. Older
+    # ones usually stay next to it, so look beside this folder and one level up.
+    $appRoot = Split-Path -Parent $script:ScriptRoot
+    $appNames = @(@((Split-Path -Leaf $appRoot), "星塵檔案") | Select-Object -Unique)
+    $found = New-Object System.Collections.ArrayList
+    $level = Split-Path -Parent $appRoot
+    for ($depth = 0; ($depth -lt 2) -and (-not [string]::IsNullOrEmpty($level)); $depth++) {
+        foreach ($folder in @(Get-ChildItem -LiteralPath $level -Directory -ErrorAction SilentlyContinue | Select-Object -First 500)) {
+            foreach ($relative in @("local\data\archive.json") + @($appNames | ForEach-Object { "$_\local\data\archive.json" })) {
+                $path = Join-Path $folder.FullName $relative
+                if ([string]::Equals($path, $script:ArchivePath, [StringComparison]::OrdinalIgnoreCase)) { continue }
+                if (Test-Path -LiteralPath $path -PathType Leaf) { [void]$found.Add((Get-Item -LiteralPath $path)) }
+            }
+        }
+        $level = Split-Path -Parent $level
+    }
+    return @($found.ToArray() | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 40)
+}
+
+function Import-PreviousArchives {
+    param([string]$DiagnosticId = "")
+
+    # Older folders are only read. Records this archive already has stay as they
+    # are; of the rest, the copy from the most recently used folder is taken.
+    $current = Read-Archive
+    $known = Get-ArchiveRecordKeys -Archive $current
+    $owners = @{}
+    foreach ($game in @("hk4e", "hkrpg", "nap")) {
+        foreach ($account in @($current.$game)) { $owners["$game|$([string]$account.uid)"] = $account }
+    }
+    $accounts = @{ hk4e = @{}; hkrpg = @{}; nap = @{} }
+    $folders = 0
+    $contributing = 0
+    $added = 0
+    foreach ($file in @(Find-PreviousArchives)) {
+        try {
+            if ($file.Length -gt $script:MaxArchiveBytes) { throw "The archive is too large." }
+            $document = [IO.File]::ReadAllText($file.FullName, $script:Utf8NoBom) | ConvertFrom-Json
+        } catch {
+            Write-InternalErrorLog -ErrorRecord $_ -Operation "archive.previous.read" -DiagnosticId $DiagnosticId
+            continue
+        }
+        $folders++
+        $before = $added
+        foreach ($game in @("hk4e", "hkrpg", "nap")) {
+            foreach ($account in @(Get-ObjectValue -Object $document -Name $game -Default @())) {
+                if ($null -eq $account) { continue }
+                $uid = [string]$account.uid
+                foreach ($record in @($account.list)) {
+                    if ($null -eq $record) { continue }
+                    $key = "$game|$uid|$([string]$record.id)"
+                    if ($known.ContainsKey($key)) { continue }
+                    $known[$key] = $true
+                    if (-not $accounts[$game].ContainsKey($uid)) {
+                        # An account this archive knows keeps its time zone and language.
+                        $owner = if ($owners.ContainsKey("$game|$uid")) { $owners["$game|$uid"] } else { $account }
+                        $accounts[$game][$uid] = [pscustomobject]@{ uid = $uid; timezone = $owner.timezone; lang = $owner.lang; list = (New-Object System.Collections.ArrayList) }
+                    }
+                    [void]$accounts[$game][$uid].list.Add($record)
+                    $added++
+                }
+            }
+        }
+        if ($added -gt $before) { $contributing++ }
+    }
+    if ($folders -eq 0) {
+        Throw-PublicError -Status 404 -Code "previous_archive_not_found" -Message "在這個資料夾附近找不到舊版的記錄。請改用「匯入 UIGF」，選擇舊版資料夾裡的 local\data\archive.json。"
+    }
+    if ($added -eq 0) {
+        return [ordered]@{ ok = $true; added = 0; folders = $folders }
+    }
+
+    $incoming = New-EmptyArchive
+    foreach ($game in @("hk4e", "hkrpg", "nap")) { $incoming.$game = @($accounts[$game].Values) }
+    $result = Import-ArchiveDocument -Document $incoming -DiagnosticId $DiagnosticId -Source "previous"
+    $result["folders"] = $contributing
+    return $result
 }
 
 function Get-ImportDocument {
@@ -1528,11 +2229,15 @@ function Get-GachaPools {
             )
         }
         "nap" {
+            # The history page sends both codes: gacha_type is an alias and
+            # real_gacha_type is the code stored in every record.
             return @(
-                [pscustomobject]@{ Type = "1"; Optional = $false },
-                [pscustomobject]@{ Type = "2"; Optional = $false },
-                [pscustomobject]@{ Type = "3"; Optional = $false },
-                [pscustomobject]@{ Type = "5"; Optional = $true; HasFallback = $true }
+                [pscustomobject]@{ Type = "1"; Alias = "1001"; Optional = $false },
+                [pscustomobject]@{ Type = "2"; Alias = "2001"; Optional = $false },
+                [pscustomobject]@{ Type = "3"; Alias = "3001"; Optional = $false },
+                [pscustomobject]@{ Type = "5"; Alias = "5001"; Optional = $true },
+                [pscustomobject]@{ Type = "102"; Alias = "12001"; Optional = $true },
+                [pscustomobject]@{ Type = "103"; Alias = "13001"; Optional = $true }
             )
         }
     }
@@ -1546,8 +2251,9 @@ function New-PrivateHttpClient {
     $handler.UseCookies = $false
     $handler.AutomaticDecompression = [Net.DecompressionMethods]::GZip -bor [Net.DecompressionMethods]::Deflate
     $client = New-Object Net.Http.HttpClient -ArgumentList $handler, $true
-    $client.Timeout = [TimeSpan]::FromSeconds(20)
-    $client.MaxResponseContentBufferSize = 2MB
+    # The official page itself waits 40 seconds: banner launches are that slow.
+    $client.Timeout = [TimeSpan]::FromSeconds(45)
+    $client.MaxResponseContentBufferSize = 4MB
     $client.DefaultRequestHeaders.UserAgent.ParseAdd("StarDustArchive/$($script:ServiceVersion)")
     return $client
 }
@@ -1556,8 +2262,8 @@ function New-GachaPageUri {
     param(
         [Parameter(Mandatory = $true)]$Captured,
         [Parameter(Mandatory = $true)][string]$PoolType,
-        [Parameter(Mandatory = $true)][int]$Page,
         [Parameter(Mandatory = $true)][string]$EndId,
+        [string]$PoolAlias = "",
         [switch]$Fallback
     )
 
@@ -1565,26 +2271,32 @@ function New-GachaPageUri {
     foreach ($key in $Captured.Query.Keys) {
         $query[[string]$key] = [string]$Captured.Query[$key]
     }
+    # A link taken from the cache may be any request the page made. begin_id
+    # belongs to its "previous page" button and would turn paging around.
+    foreach ($name in @("begin_id", "real_gacha_type")) { [void]$query.Remove($name) }
     if ($Captured.Game -eq "hk4e") {
         # Genshin omits item_id. Request one of the four languages included in
         # the bundled offline index so every new response can be made UIGF-valid.
         $query["lang"] = if ($Captured.Uri.DnsSafeHost.EndsWith(".mihoyo.com", [StringComparison]::OrdinalIgnoreCase)) { "zh-cn" } else { "zh-tw" }
+    }
+    if ($Captured.Game -eq "hkrpg") {
+        # 3.5.0 and later answer in list_v2, grouped for display. 3.4.0 keeps the
+        # flat list with one row per warp.
+        $query["version_switch"] = "3.4.0"
     }
     # The official API uses end_id as its cursor.  Keep page at 1 so the cursor
     # cannot skip a page when the upstream list changes during a long sync.
     $query["page"] = "1"
     $query["size"] = "20"
     $query["end_id"] = $EndId
+    $query["gacha_type"] = $PoolType
     if ($Captured.Game -eq "nap") {
         $query["real_gacha_type"] = $PoolType
-        if (($PoolType -eq "5") -and (-not $Fallback)) {
-            $query["gacha_type"] = "5001"
+        if ($Fallback -or [string]::IsNullOrWhiteSpace($PoolAlias)) {
+            [void]$query.Remove("gacha_type")
         } else {
-            $query["gacha_type"] = $PoolType
+            $query["gacha_type"] = $PoolAlias
         }
-    } else {
-        [void]$query.Remove("real_gacha_type")
-        $query["gacha_type"] = $PoolType
     }
 
     $builder = New-Object UriBuilder -ArgumentList $Captured.Uri
@@ -1599,67 +2311,89 @@ function New-GachaPageUri {
     return $builder.Uri
 }
 
+function Wait-HttpTask {
+    param(
+        [Parameter(Mandatory = $true)]$Task,
+        [int]$TimeoutSeconds = 0
+    )
+
+    # Waiting in short steps lets a cancelled sync stop during a slow request.
+    $deadline = [DateTime]::UtcNow.AddSeconds($(if ($TimeoutSeconds -gt 0) { $TimeoutSeconds } else { 3600 }))
+    while (-not $Task.IsCompleted) {
+        [void][Threading.Tasks.Task]::WaitAny([Threading.Tasks.Task[]]@($Task), 250)
+        if ($Task.IsCompleted) { break }
+        Assert-SyncClientConnected
+        if ([DateTime]::UtcNow -gt $deadline) { throw (New-Object TimeoutException) }
+    }
+    return $Task.GetAwaiter().GetResult()
+}
+
 function Invoke-GachaPage {
     param(
         [Parameter(Mandatory = $true)][Net.Http.HttpClient]$Client,
         [Parameter(Mandatory = $true)][Uri]$Uri,
         [switch]$OptionalPool,
-        [int]$RateLimitAttempt = 0
+        [switch]$Once
     )
 
-    $responseText = $null
-    for ($attempt = 1; $attempt -le 3; $attempt++) {
+    $maximumFailures = if ($Once) { 1 } else { 4 }
+    $maximumWaits = if ($Once) { 0 } else { 5 }
+    $failures = 0
+    $waits = 0
+    while ($true) {
+        $responseText = ""
         $response = $null
         try {
-            $response = $Client.GetAsync($Uri).GetAwaiter().GetResult()
+            $response = Wait-HttpTask -Task $Client.GetAsync($Uri) -TimeoutSeconds $(if ($Once) { 10 } else { 0 })
             $status = [int]$response.StatusCode
             if (($status -ge 300) -and ($status -lt 400)) {
                 Throw-PublicError -Status 502 -Code "redirect_denied" -Message "官方服務要求重新導向；為保護授權資訊，請回到遊戲重新取得網址。"
             }
             if (($status -eq 429) -or ($status -ge 500)) {
-                if ($attempt -lt 3) {
-                    Start-Sleep -Milliseconds (400 * $attempt)
-                    continue
-                }
                 Throw-PublicError -Status 502 -Code "upstream_busy" -Message "官方抽卡服務暫時忙碌，請稍後再試。"
             }
             if (-not $response.IsSuccessStatusCode) {
                 Throw-PublicError -Status 502 -Code "upstream_rejected" -Message "官方抽卡服務拒絕請求，請在遊戲內重新開啟抽卡紀錄後再試。"
             }
-            $responseText = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult()
-            break
+            $responseText = Wait-HttpTask -Task $response.Content.ReadAsStringAsync()
         } catch {
+            # Only a busy server or a broken connection is worth another try.
             $public = Get-PublicErrorInfo -ErrorRecord $_
-            if ($public.Code -ne "internal_error") {
-                throw
-            }
-            if ($attempt -ge 3) {
+            if ($public.Code -notin @("internal_error", "upstream_busy")) { throw }
+            $failures++
+            if ($failures -ge $maximumFailures) {
+                Write-InternalErrorLog -ErrorRecord $_ -Operation "gacha_request"
+                if ($public.Code -eq "upstream_busy") { throw }
                 Throw-PublicError -Status 502 -Code "upstream_unreachable" -Message "無法連線至官方抽卡服務，請檢查網路後再試。"
             }
-            Start-Sleep -Milliseconds (400 * $attempt)
+            Wait-SyncDelay -Milliseconds ([int](1000 * [Math]::Pow(2, $failures - 1)))
+            continue
         } finally {
-            if ($null -ne $response) {
-                $response.Dispose()
-            }
+            if ($null -ne $response) { $response.Dispose() }
         }
-    }
 
-    try {
-        $payload = $responseText | ConvertFrom-Json
-    } catch {
-        Throw-PublicError -Status 502 -Code "invalid_upstream_response" -Message "官方抽卡服務回應格式異常，請稍後再試。"
-    }
-    $retcodeText = [string](Get-ObjectValue -Object $payload -Name "retcode" -Default "-1")
-    $retcode = -1
-    [void][int]::TryParse($retcodeText, [ref]$retcode)
-    if ($retcode -ne 0) {
+        try {
+            $payload = $responseText | ConvertFrom-Json
+        } catch {
+            Throw-PublicError -Status 502 -Code "invalid_upstream_response" -Message "官方抽卡服務回應格式異常，請稍後再試。"
+        }
+        $retcode = -1
+        [void][int]::TryParse([string](Get-ObjectValue -Object $payload -Name "retcode" -Default "-1"), [ref]$retcode)
+        if ($retcode -eq 0) {
+            $data = Get-ObjectValue -Object $payload -Name "data" -Default $null
+            if ($null -eq $data) {
+                Throw-PublicError -Status 502 -Code "invalid_upstream_response" -Message "官方抽卡服務回應缺少資料。"
+            }
+            return $data
+        }
         if ($retcode -eq -110) {
-            if ($RateLimitAttempt -ge 3) {
+            $waits++
+            if ($waits -gt $maximumWaits) {
                 Throw-PublicError -Status 429 -Code "upstream_rate_limited" -Message "官方抽卡服務要求稍候，請隔一分鐘後再試。"
             }
-            $backoff = [int](700 * [Math]::Pow(2, $RateLimitAttempt))
-            Start-Sleep -Milliseconds $backoff
-            return Invoke-GachaPage -Client $Client -Uri $Uri -OptionalPool:$OptionalPool -RateLimitAttempt ($RateLimitAttempt + 1)
+            Send-SyncProgress -Details ([ordered]@{ phase = "waiting" })
+            Wait-SyncDelay -Milliseconds ([int](1000 * [Math]::Pow(2, $waits - 1)))
+            continue
         }
         if ($OptionalPool -and ($retcode -in @(-120, -102, -1))) {
             return $null
@@ -1667,14 +2401,79 @@ function Invoke-GachaPage {
         if ($retcode -in @(-100, -101, -120, -10001)) {
             Throw-PublicError -Status 401 -Code "gacha_url_expired" -Message "抽卡網址已過期或無效，請在遊戲內重新開啟抽卡紀錄後再同步。"
         }
+        if ($retcode -eq -109) {
+            Throw-PublicError -Status 401 -Code "gacha_url_invalid" -Message "這個網址不是抽卡紀錄頁的網址，請在遊戲內重新開啟抽卡紀錄後再同步。"
+        }
         Throw-PublicError -Status 502 -Code "upstream_error" -Message "官方抽卡服務未能提供紀錄（代碼 $retcode）。"
     }
+}
 
-    $data = Get-ObjectValue -Object $payload -Name "data" -Default $null
-    if ($null -eq $data) {
-        Throw-PublicError -Status 502 -Code "invalid_upstream_response" -Message "官方抽卡服務回應缺少資料。"
+function Get-AnnouncedGachaPools {
+    param(
+        [Parameter(Mandatory = $true)][Net.Http.HttpClient]$Client,
+        [Parameter(Mandatory = $true)]$Captured,
+        [string[]]$KnownTypes
+    )
+
+    # Genshin's history page asks this endpoint which tabs to show. Reading it
+    # picks up a banner type that a later game version adds. The other two games
+    # hard-code their tabs in the page.
+    if ($Captured.Game -ne "hk4e") { return @() }
+    $builder = New-Object UriBuilder -ArgumentList $Captured.Uri
+    $builder.Path = "/gacha_info/api/getConfigList"
+    try {
+        $data = Invoke-GachaPage -Client $Client -Uri $builder.Uri -Once
+    } catch {
+        $code = (Get-PublicErrorInfo -ErrorRecord $_).Code
+        if ($code -in @("gacha_url_expired", "gacha_url_invalid", "sync_cancelled")) { throw }
+        return @()
     }
-    return $data
+    $pools = New-Object System.Collections.ArrayList
+    foreach ($type in @(Get-ObjectValue -Object $data -Name "gacha_type_list" -Default @())) {
+        $key = [string](Get-ObjectValue -Object $type -Name "key" -Default "")
+        # 400 is the second character banner; 301 already returns its records.
+        if (($key -notmatch '^[0-9]{1,6}$') -or ($key -eq "400") -or ($key -in $KnownTypes)) { continue }
+        [void]$pools.Add([pscustomobject]@{ Type = $key; Optional = $true })
+    }
+    return @($pools.ToArray() | Select-Object -First 8)
+}
+
+function Expand-GachaItems {
+    param(
+        $Value,
+        [AllowEmptyCollection()][System.Collections.ArrayList]$Output,
+        [int]$Depth = 0
+    )
+
+    if (($null -eq $Value) -or ($Depth -gt 6)) { return }
+    if ($Value -is [Array]) {
+        foreach ($entry in $Value) { Expand-GachaItems -Value $entry -Output $Output -Depth ($Depth + 1) }
+        return
+    }
+    $group = Get-ObjectValue -Object $Value -Name "item_group" -Default $null
+    if ($null -ne $group) {
+        Expand-GachaItems -Value $group -Output $Output -Depth ($Depth + 1)
+        return
+    }
+    # An empty group reads as $null. It is a wrapper, not a damaged record.
+    if (($null -ne $Value.PSObject.Properties["item_group"]) -and ($null -eq $Value.PSObject.Properties["id"])) { return }
+    [void]$Output.Add($Value)
+}
+
+function Get-GachaPageItems {
+    param($Data)
+
+    # Star Rail 3.5 added list_v2, which nests a ten-pull in item_group arrays.
+    # Requests ask for the flat list; this keeps a sync working if the server
+    # ever stops offering it.
+    $items = New-Object System.Collections.ArrayList
+    foreach ($name in @("list", "list_v2")) {
+        Expand-GachaItems -Value (Get-ObjectValue -Object $Data -Name $name -Default $null) -Output $items
+        if ($items.Count -gt 0) {
+            return [pscustomobject]@{ Items = $items.ToArray(); Grouped = ($name -eq "list_v2") }
+        }
+    }
+    return [pscustomobject]@{ Items = @(); Grouped = $false }
 }
 
 function Convert-ApiItemToRecord {
@@ -1684,7 +2483,8 @@ function Convert-ApiItemToRecord {
         [Parameter(Mandatory = $true)][string]$PoolType
     )
 
-    $apiGachaType = [string](Get-ObjectValue -Object $Item -Name "gacha_type" -Default $PoolType)
+    $apiGachaType = [string](Get-ObjectValue -Object $Item -Name "gacha_type" -Default "")
+    if ([string]::IsNullOrWhiteSpace($apiGachaType)) { $apiGachaType = $PoolType }
     $uigfGachaType = [string](Get-ObjectValue -Object $Item -Name "uigf_gacha_type" -Default $apiGachaType)
     if (($Game -eq "hk4e") -and ($apiGachaType -eq "400")) {
         $uigfGachaType = "301"
@@ -1693,17 +2493,25 @@ function Convert-ApiItemToRecord {
     $record = [pscustomobject][ordered]@{
         id = [string](Get-ObjectValue -Object $Item -Name "id" -Default "")
         item_id = [string](Get-ObjectValue -Object $Item -Name "item_id" -Default "")
-        name = [string](Get-ObjectValue -Object $Item -Name "name" -Default (Get-ObjectValue -Object $Item -Name "item_name" -Default "未知項目"))
-        item_type = [string](Get-ObjectValue -Object $Item -Name "item_type" -Default "未知")
-        rank_type = [string](Get-ObjectValue -Object $Item -Name "rank_type" -Default "3")
+        name = [string](Get-ObjectValue -Object $Item -Name "name" -Default (Get-ObjectValue -Object $Item -Name "item_name" -Default ""))
+        item_type = [string](Get-ObjectValue -Object $Item -Name "item_type" -Default "")
+        rank_type = [string](Get-ObjectValue -Object $Item -Name "rank_type" -Default "")
         count = [string](Get-ObjectValue -Object $Item -Name "count" -Default "1")
         time = [string](Get-ObjectValue -Object $Item -Name "time" -Default "")
         gacha_type = $apiGachaType
         uigf_gacha_type = $uigfGachaType
+        op_gacha_type = [string](Get-ObjectValue -Object $Item -Name "op_gacha_type" -Default "")
         gacha_id = [string](Get-ObjectValue -Object $Item -Name "gacha_id" -Default "")
     }
     if (($Game -eq "hk4e") -and [string]::IsNullOrWhiteSpace([string]$record.item_id)) {
-        $record.item_id = Get-GenshinItemId -Name ([string]$record.name)
+        try {
+            $record.item_id = Get-GenshinItemId -Name ([string]$record.name)
+        } catch {
+            # An item newer than the bundled index must not stop the sync: the
+            # record is real. It keeps its name and gets its id once the index
+            # knows it (see Repair-GenshinItemIds).
+            if ((Get-PublicErrorInfo -ErrorRecord $_).Code -ne "unresolved_item_id") { throw }
+        }
     }
     return ConvertTo-StandardRecord -Record $record -Game $Game -FallbackGachaType $PoolType
 }
@@ -1814,7 +2622,7 @@ function Get-StandardGameLogs {
     foreach ($localLow in @(Get-LocalLowRoots)) {
         foreach ($vendor in @("miHoYo", "HoYoverse", "Cognosphere")) {
             foreach ($folder in $metadata.Folders) {
-                foreach ($fileName in @("output_log.txt", "Player.log", "Player-prev.log")) {
+                foreach ($fileName in @("output_log.txt", "output_log.txt.last", "Player.log", "Player-prev.log")) {
                     $path = Join-Path (Join-Path (Join-Path $localLow $vendor) $folder) $fileName
                     if ((Test-Path -LiteralPath $path -PathType Leaf) -and (-not $seen.ContainsKey($path))) {
                         $seen[$path] = $true
@@ -1827,9 +2635,22 @@ function Get-StandardGameLogs {
     return @($paths.ToArray() | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 36)
 }
 
+function Add-UniquePath {
+    param(
+        [AllowEmptyCollection()][System.Collections.ArrayList]$List,
+        [hashtable]$Seen,
+        $Path
+    )
+
+    $text = [string]$Path
+    if ([string]::IsNullOrWhiteSpace($text) -or $Seen.ContainsKey($text)) { return }
+    $Seen[$text] = $true
+    [void]$List.Add($text)
+}
+
 function Resolve-GameRootToDataPaths {
     param(
-        [Parameter(Mandatory = $true)][string]$Root,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Root,
         [Parameter(Mandatory = $true)][ValidateSet("hk4e", "hkrpg", "nap")][string]$Game
     )
 
@@ -1853,7 +2674,10 @@ function Resolve-GameRootToDataPaths {
 }
 
 function Get-HypRegisteredDataPaths {
-    param([Parameter(Mandatory = $true)][ValidateSet("hk4e", "hkrpg", "nap")][string]$Game)
+    param(
+        [Parameter(Mandatory = $true)][ValidateSet("hk4e", "hkrpg", "nap")][string]$Game,
+        [string]$RegistryRoot = "Software"
+    )
 
     $metadata = Get-StandardGameMetadata -Game $Game
     $results = New-Object System.Collections.ArrayList
@@ -1862,17 +2686,31 @@ function Get-HypRegisteredDataPaths {
         $baseKey = $null
         try {
             $baseKey = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::CurrentUser, $view)
-            foreach ($vendor in @("Cognosphere", "miHoYo")) {
-                foreach ($gameId in $metadata.GameIds) {
+            foreach ($vendor in @("Cognosphere", "miHoYo", "HoYoverse")) {
+                # HoYoPlay moves its keys when the launcher changes (HYP\1_0,
+                # HYP\1_1, HYP\standalone\...), so look for the game ids below
+                # HYP instead of naming one version.
+                $pending = New-Object System.Collections.Queue
+                $pending.Enqueue(@("$RegistryRoot\$vendor\HYP", 0))
+                $visited = 0
+                while (($pending.Count -gt 0) -and ($visited -lt 512)) {
+                    $entry = $pending.Dequeue()
+                    $visited++
                     $subKey = $null
                     try {
-                        $subKey = $baseKey.OpenSubKey("Software\$vendor\HYP\1_0\$gameId", $false)
+                        $subKey = $baseKey.OpenSubKey([string]$entry[0], $false)
                         if ($null -eq $subKey) { continue }
-                        $root = [string]$subKey.GetValue("GameInstallPath", $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-                        foreach ($dataPath in @(Resolve-GameRootToDataPaths -Root $root -Game $Game)) {
-                            if (-not $seen.ContainsKey($dataPath)) {
-                                $seen[$dataPath] = $true
-                                [void]$results.Add($dataPath)
+                        if (([string]$entry[0]).Split('\')[-1] -in $metadata.GameIds) {
+                            $root = [string]$subKey.GetValue("GameInstallPath", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                            if (-not [string]::IsNullOrWhiteSpace($root)) {
+                                foreach ($dataPath in @(Resolve-GameRootToDataPaths -Root $root -Game $Game)) {
+                                    Add-UniquePath -List $results -Seen $seen -Path $dataPath
+                                }
+                            }
+                        }
+                        if ([int]$entry[1] -lt 6) {
+                            foreach ($name in $subKey.GetSubKeyNames()) {
+                                $pending.Enqueue(@("$($entry[0])\$name", ([int]$entry[1] + 1)))
                             }
                         }
                     } catch {
@@ -1947,75 +2785,79 @@ function Get-DefaultInstallDataPaths {
     }
 
     $searchRoots = New-Object System.Collections.ArrayList
+    $seenRoots = @{}
     foreach ($environmentName in @("ProgramFiles", "ProgramFiles(x86)")) {
         $programFiles = [Environment]::GetEnvironmentVariable($environmentName)
         if (-not [string]::IsNullOrWhiteSpace($programFiles)) {
-            [void]$searchRoots.Add((Join-Path $programFiles "HoYoPlay\games"))
-            [void]$searchRoots.Add($programFiles)
+            Add-UniquePath -List $searchRoots -Seen $seenRoots -Path (Join-Path $programFiles "HoYoPlay\games")
+            Add-UniquePath -List $searchRoots -Seen $seenRoots -Path $programFiles
         }
     }
-    foreach ($drive in @(Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue)) {
-        if ([string]::IsNullOrWhiteSpace($drive.Root)) { continue }
-        [void]$searchRoots.Add((Join-Path $drive.Root "HoYoPlay\games"))
-        [void]$searchRoots.Add((Join-Path $drive.Root "Games\HoYoPlay\games"))
+    foreach ($drive in [IO.DriveInfo]::GetDrives()) {
+        # Skip network and empty removable drives: probing them can stall.
+        try { if (($drive.DriveType -ne [IO.DriveType]::Fixed) -or (-not $drive.IsReady)) { continue } } catch { continue }
+        foreach ($folder in @("HoYoPlay\games", "Games\HoYoPlay\games", "Program Files\HoYoPlay\games", "Program Files")) {
+            Add-UniquePath -List $searchRoots -Seen $seenRoots -Path (Join-Path $drive.RootDirectory.FullName $folder)
+        }
     }
 
     $results = New-Object System.Collections.ArrayList
     $seen = @{}
-    foreach ($dataPath in @((Get-RunningGameDataPaths -Game $Game) + (Get-HypRegisteredDataPaths -Game $Game))) {
-        if (-not $seen.ContainsKey($dataPath)) {
-            $seen[$dataPath] = $true
-            [void]$results.Add($dataPath)
-        }
+    # Each source may return nothing, one path, or several. Joining two bare
+    # function results with "+" gives $null or one long string, never a list.
+    foreach ($dataPath in @(Get-RunningGameDataPaths -Game $Game)) {
+        Add-UniquePath -List $results -Seen $seen -Path $dataPath
+    }
+    foreach ($dataPath in @(Get-HypRegisteredDataPaths -Game $Game)) {
+        Add-UniquePath -List $results -Seen $seen -Path $dataPath
     }
     $overrideRoots = [Environment]::GetEnvironmentVariable("STARDUST_GAME_ROOTS", "Process")
     if (-not [string]::IsNullOrWhiteSpace($overrideRoots)) {
         foreach ($overrideRoot in $overrideRoots.Split(';')) {
             foreach ($dataPath in @(Resolve-GameRootToDataPaths -Root $overrideRoot -Game $Game)) {
-                if (-not $seen.ContainsKey($dataPath)) {
-                    $seen[$dataPath] = $true
-                    [void]$results.Add($dataPath)
-                }
+                Add-UniquePath -List $results -Seen $seen -Path $dataPath
             }
         }
     }
     foreach ($root in $searchRoots) {
         foreach ($relativePath in $relativePaths) {
             try { $candidate = [IO.Path]::GetFullPath((Join-Path $root $relativePath)) } catch { continue }
-            if ((Test-Path -LiteralPath $candidate -PathType Container) -and (-not $seen.ContainsKey($candidate))) {
-                $seen[$candidate] = $true
-                [void]$results.Add($candidate)
+            if (Test-Path -LiteralPath $candidate -PathType Container) {
+                Add-UniquePath -List $results -Seen $seen -Path $candidate
             }
         }
     }
     return @($results.ToArray())
 }
 
-function Read-BoundedFileTailText {
+function Read-SharedFileRange {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
-        [int]$MaximumBytes = 8MB
+        [long]$Offset = 0,
+        [Parameter(Mandatory = $true)][long]$MaximumBytes
     )
 
-    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
+    # The game keeps these files open and Chromium may rename or delete them
+    # while they are read, so share every kind of access.
+    $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
     try {
-        $length = [Math]::Min([long]$MaximumBytes, $stream.Length)
-        if ($stream.Length -gt $length) {
-            [void]$stream.Seek(-1 * $length, [IO.SeekOrigin]::End)
-        }
-        $buffer = New-Object byte[] ([int]$length)
-        $offset = 0
-        while ($offset -lt $buffer.Length) {
-            $read = $stream.Read($buffer, $offset, $buffer.Length - $offset)
+        if ($Offset -lt 0) { $Offset = [Math]::Max(0L, $stream.Length + $Offset) }
+        [void]$stream.Seek($Offset, [IO.SeekOrigin]::Begin)
+        $length = [int][Math]::Max(0L, [Math]::Min($MaximumBytes, $stream.Length - $Offset))
+        $buffer = New-Object byte[] $length
+        $filled = 0
+        while ($filled -lt $length) {
+            $read = $stream.Read($buffer, $filled, $length - $filled)
             if ($read -le 0) { break }
-            $offset += $read
+            $filled += $read
         }
-        if ($offset -lt $buffer.Length) {
-            $actual = New-Object byte[] $offset
-            [Array]::Copy($buffer, $actual, $offset)
+        if ($filled -lt $length) {
+            $actual = New-Object byte[] $filled
+            [Array]::Copy($buffer, $actual, $filled)
             $buffer = $actual
         }
-        return [Text.Encoding]::UTF8.GetString($buffer)
+        return ,$buffer
     } finally {
         $stream.Dispose()
     }
@@ -2024,39 +2866,25 @@ function Read-BoundedFileTailText {
 function Read-BoundedFileSampleText {
     param(
         [Parameter(Mandatory = $true)][string]$Path,
-        [int]$MaximumBytes = 8MB
+        [long]$MaximumBytes = 32MB
     )
 
-    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite)
-    try {
-        if ($stream.Length -le $MaximumBytes) {
-            $buffer = New-Object byte[] ([int]$stream.Length)
-            $read = $stream.Read($buffer, 0, $buffer.Length)
-            if ($read -lt $buffer.Length) {
-                $actual = New-Object byte[] $read
-                [Array]::Copy($buffer, $actual, $read)
-                $buffer = $actual
-            }
-            return [Text.Encoding]::UTF8.GetString($buffer)
-        }
-
-        $half = [int][Math]::Floor($MaximumBytes / 2)
-        $head = New-Object byte[] $half
-        $headRead = $stream.Read($head, 0, $head.Length)
-        [void]$stream.Seek(-1 * $half, [IO.SeekOrigin]::End)
-        $tail = New-Object byte[] $half
-        $tailRead = $stream.Read($tail, 0, $tail.Length)
-        $headText = [Text.Encoding]::UTF8.GetString($head, 0, $headRead)
-        $tailText = [Text.Encoding]::UTF8.GetString($tail, 0, $tailRead)
-        return "$headText`n$tailText"
-    } finally {
-        $stream.Dispose()
+    # Install paths are logged at startup and links are logged last, so a file
+    # over the limit is sampled from both ends, favouring the end.
+    $length = (Get-Item -LiteralPath $Path).Length
+    if ($length -le $MaximumBytes) {
+        return [Text.Encoding]::UTF8.GetString((Read-SharedFileRange -Path $Path -MaximumBytes $MaximumBytes))
     }
+    $headBytes = [long][Math]::Floor($MaximumBytes / 4)
+    $tailBytes = $MaximumBytes - $headBytes
+    $head = [Text.Encoding]::UTF8.GetString((Read-SharedFileRange -Path $Path -MaximumBytes $headBytes))
+    $tail = [Text.Encoding]::UTF8.GetString((Read-SharedFileRange -Path $Path -Offset (-1 * $tailBytes) -MaximumBytes $tailBytes))
+    return "$head`n$tail"
 }
 
 function Get-ValidatedDataPathsFromLog {
     param(
-        [Parameter(Mandatory = $true)][string]$Text,
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text,
         [Parameter(Mandatory = $true)][ValidateSet("hk4e", "hkrpg", "nap")][string]$Game
     )
 
@@ -2064,8 +2892,7 @@ function Get-ValidatedDataPathsFromLog {
     $results = New-Object System.Collections.ArrayList
     $seen = @{}
     $pattern = '(?i)(?<path>[a-z]:[\\/][^''"\r\n<>]{1,260}?_Data)(?=[\\/])'
-    $matches = [regex]::Matches($Text, $pattern)
-    foreach ($match in @($matches | Select-Object -First 32)) {
+    foreach ($match in @([regex]::Matches($Text, $pattern) | Select-Object -First 32)) {
         $candidate = $match.Groups["path"].Value.Replace('/', [IO.Path]::DirectorySeparatorChar)
         try {
             $fullPath = [IO.Path]::GetFullPath($candidate)
@@ -2088,19 +2915,18 @@ function Get-ValidatedDataPathsFromLog {
     return @($results.ToArray())
 }
 
-function Get-BoundedCacheCandidates {
-    param([Parameter(Mandatory = $true)][string[]]$DataPaths)
+function Get-WebCacheDirectories {
+    param([AllowEmptyCollection()][string[]]$DataPaths)
 
-    $priorityFiles = New-Object System.Collections.ArrayList
-    $recentFiles = New-Object System.Collections.ArrayList
+    $results = New-Object System.Collections.ArrayList
     $seen = @{}
     foreach ($dataPath in @($DataPaths | Select-Object -First 12)) {
+        if ([string]::IsNullOrWhiteSpace($dataPath)) { continue }
         $webCaches = Join-Path $dataPath "webCaches"
-        if (-not (Test-Path -LiteralPath $webCaches -PathType Container)) {
-            continue
-        }
+        if (-not (Test-Path -LiteralPath $webCaches -PathType Container)) { continue }
 
-        $versionRoots = New-Object System.Collections.ArrayList
+        # Every webview version keeps its own folder and old ones stay behind.
+        $roots = New-Object System.Collections.ArrayList
         foreach ($directory in @(Get-ChildItem -LiteralPath $webCaches -Directory -ErrorAction SilentlyContinue |
             Sort-Object -Property @(
                 @{ Expression = {
@@ -2109,79 +2935,227 @@ function Get-BoundedCacheCandidates {
                 }; Descending = $true },
                 @{ Expression = { $_.LastWriteTimeUtc }; Descending = $true }
             ) | Select-Object -First 8)) {
-            [void]$versionRoots.Add($directory)
+            [void]$roots.Add($directory.FullName)
         }
-        [void]$versionRoots.Add((Get-Item -LiteralPath $webCaches))
+        [void]$roots.Add($webCaches)
 
-        foreach ($versionRoot in $versionRoots) {
-            foreach ($relativeCache in @("Cache\Cache_Data", "cache\Cache_Data")) {
-                $cacheData = Join-Path $versionRoot.FullName $relativeCache
-                if (-not (Test-Path -LiteralPath $cacheData -PathType Container)) {
-                    continue
-                }
-                # Chromium's active gacha cache key is commonly stored in data_2.
-                # These block files can keep an old LastWriteTime until the webview
-                # flushes metadata, so they must not compete with newer f_* entries.
-                foreach ($fileName in @("data_2", "data_1", "data_3", "data_0")) {
-                    $filePath = Join-Path $cacheData $fileName
-                    if ((Test-Path -LiteralPath $filePath -PathType Leaf) -and
-                        (-not $seen.ContainsKey($filePath))) {
-                        $seen[$filePath] = $true
-                        [void]$priorityFiles.Add((Get-Item -LiteralPath $filePath))
-                    }
-                }
-
-                foreach ($file in @(Get-ChildItem -LiteralPath $cacheData -File -ErrorAction SilentlyContinue |
-                    Where-Object { $_.Name -match '^f_[0-9a-f]+$' } |
-                    Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 12)) {
-                    if (-not $seen.ContainsKey($file.FullName)) {
-                        $seen[$file.FullName] = $true
-                        [void]$recentFiles.Add($file)
-                    }
+        foreach ($root in $roots) {
+            foreach ($relativeCache in @("Cache\Cache_Data", "Default\Cache\Cache_Data")) {
+                $candidate = Join-Path $root $relativeCache
+                if (Test-Path -LiteralPath $candidate -PathType Container) {
+                    Add-UniquePath -List $results -Seen $seen -Path $candidate
                 }
             }
         }
     }
-    $priority = @($priorityFiles.ToArray() | Select-Object -First 96)
-    $recent = @($recentFiles.ToArray() | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 96)
-    return @($priority + $recent)
+    return @($results.ToArray())
 }
 
-function Find-ValidGachaUrlInText {
+function ConvertFrom-ChromiumTime {
+    param([long]$Microseconds)
+
+    # Chromium counts microseconds since 1601-01-01 UTC; FILETIME uses 100 ns.
+    if (($Microseconds -lt 13000000000000000) -or ($Microseconds -gt 20000000000000000)) { return $null }
+    $value = [DateTime]::FromFileTimeUtc($Microseconds * 10)
+    if ($value -gt [DateTime]::UtcNow.AddDays(1)) { return $null }
+    return $value
+}
+
+function Get-ChromiumEntryTime {
     param(
-        [Parameter(Mandatory = $true)][string]$Text,
-        [Parameter(Mandatory = $true)][ValidateSet("hk4e", "hkrpg", "nap")][string]$Game
+        [Parameter(Mandatory = $true)]$BlockFile,
+        [Parameter(Mandatory = $true)][int]$Offset,
+        [AllowEmptyCollection()][object[]]$IndexFiles
     )
 
-    $normalized = $Text.Replace('\/', '/').Replace('\u0026', '&').Replace('\x26', '&').Replace('&amp;', '&')
-    $regex = New-Object Text.RegularExpressions.Regex -ArgumentList @(
-        'https://[^\s"''<>\\\x00-\x1F]{10,8192}',
-        ([Text.RegularExpressions.RegexOptions]::IgnoreCase -bor [Text.RegularExpressions.RegexOptions]::CultureInvariant),
-        ([TimeSpan]::FromSeconds(2))
-    )
-    try {
-        $urlMatches = $regex.Matches($normalized)
-    } catch {
+    # Block-file layout: an 8 KB header, then equal blocks. An entry record is a
+    # 256-byte block with creation_time at +24, key_len at +32, the address of a
+    # long key at +36 and a short key stored inline from +96.
+    $header = 8192
+    if (($Offset -lt $header) -or ($BlockFile.BlockSize -le 0)) { return $null }
+    $block = [int][Math]::Floor(($Offset - $header) / $BlockFile.BlockSize)
+
+    if ($BlockFile.BlockSize -eq 256) {
+        for ($back = 0; ($back -le 3) -and ($back -le $block); $back++) {
+            $start = $header + (($block - $back) * 256)
+            $keyLength = [BitConverter]::ToInt32($BlockFile.Bytes, $start + 32)
+            if (($keyLength -le 0) -or ($keyLength -gt 928) -or
+                ([BitConverter]::ToUInt32($BlockFile.Bytes, $start + 36) -ne 0) -or
+                ($Offset -lt ($start + 96)) -or ($Offset -ge ($start + 96 + $keyLength))) {
+                continue
+            }
+            $time = ConvertFrom-ChromiumTime -Microseconds ([BitConverter]::ToInt64($BlockFile.Bytes, $start + 24))
+            if ($null -ne $time) { return $time }
+        }
         return $null
     }
 
-    # Do not name this collection $matches: PowerShell's case-insensitive
-    # automatic $Matches variable is overwritten by every -match operation.
-    for ($index = $urlMatches.Count - 1; $index -ge 0; $index--) {
-        $candidate = $urlMatches[$index].Value.TrimEnd('.', ',', ';', '}', ']', ')')
-        if ($candidate -notmatch '(?i)(?:getGachaLog|authkey(?:=|%3d))') {
-            continue
-        }
-        try {
-            return Resolve-CapturedGachaUrl -Url $candidate -RequestedGame $Game
-        } catch {
-            continue
+    # A long key lives in a 1 KB or 4 KB block file. Its entry record holds the
+    # address: file type and block count, file number, then the first block.
+    $typeBits = switch ($BlockFile.BlockSize) { 1024 { 0xB0 } 4096 { 0xC0 } default { 0 } }
+    if ($typeBits -eq 0) { return $null }
+    for ($back = 0; ($back -le 3) -and ($back -le $block); $back++) {
+        $firstBlock = $block - $back
+        for ($extraBlocks = $back; $extraBlocks -le 3; $extraBlocks++) {
+            $address = New-Object string -ArgumentList (,[char[]]@(($firstBlock -band 0xFF), (($firstBlock -shr 8) -band 0xFF), $BlockFile.Number, ($typeBits -bor $extraBlocks)))
+            foreach ($indexFile in $IndexFiles) {
+                $position = $indexFile.Text.IndexOf($address, $header, [StringComparison]::Ordinal)
+                while ($position -ge 0) {
+                    if ((($position - $header) % 256) -eq 36) {
+                        $time = ConvertFrom-ChromiumTime -Microseconds ([BitConverter]::ToInt64($indexFile.Bytes, $position - 12))
+                        if ($null -ne $time) { return $time }
+                    }
+                    $position = $indexFile.Text.IndexOf($address, $position + 1, [StringComparison]::Ordinal)
+                }
+            }
         }
     }
     return $null
 }
 
-function Find-CapturedGachaUrl {
+function Find-GachaUrlsInText {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyString()][string]$Text,
+        [Parameter(Mandatory = $true)][ValidateSet("hk4e", "hkrpg", "nap")][string]$Game,
+        [int]$Maximum = 4,
+        [switch]$Raw
+    )
+
+    if ($Text.IndexOf("authkey", [StringComparison]::OrdinalIgnoreCase) -lt 0) { return @() }
+    # Binary cache files keep plain URLs, and their offsets must stay valid.
+    $searchText = $Text
+    if (-not $Raw) {
+        $searchText = $Text.Replace('\/', '/').Replace('\u0026', '&').Replace('\x26', '&').Replace('&amp;', '&')
+    }
+    # Printable ASCII except quotes, angle brackets and backslash. IgnoreCase must
+    # stay off: with it, .NET widens large ranges by case pairs and drops "k".
+    $regex = New-Object Text.RegularExpressions.Regex -ArgumentList @(
+        'https://[\x21\x23-\x26\x28-\x3B\x3D\x3F-\x5B\x5D-\x7E]{10,8192}',
+        [Text.RegularExpressions.RegexOptions]::CultureInvariant,
+        ([TimeSpan]::FromSeconds(5))
+    )
+    try {
+        $urlMatches = $regex.Matches($searchText)
+        $matchCount = $urlMatches.Count
+    } catch {
+        return @()
+    }
+
+    # The newest text comes last. One link appears many times because every tab
+    # and page repeats it: keep each authkey once, with the places it was seen.
+    $results = New-Object System.Collections.ArrayList
+    $byKey = @{}
+    for ($index = $matchCount - 1; $index -ge 0; $index--) {
+        $match = $urlMatches[$index]
+        $keyMatch = [regex]::Match($match.Value, '(?i)[?&]authkey=([^&#]+)')
+        if (-not $keyMatch.Success) { continue }
+        $authKey = $keyMatch.Groups[1].Value
+        if ($byKey.ContainsKey($authKey)) {
+            if ($byKey[$authKey].Offsets.Count -lt 8) { [void]$byKey[$authKey].Offsets.Add([int]$match.Index) }
+            continue
+        }
+        if ($results.Count -ge $Maximum) { continue }
+        try {
+            $captured = Resolve-CapturedGachaUrl -Url $match.Value.TrimEnd('.', ',', ';', '}', ']', ')') -RequestedGame $Game
+        } catch {
+            continue
+        }
+        $offsets = New-Object System.Collections.ArrayList
+        [void]$offsets.Add([int]$match.Index)
+        $byKey[$authKey] = [pscustomobject]@{ Captured = $captured; Offsets = $offsets }
+        [void]$results.Add($byKey[$authKey])
+    }
+    return @($results.ToArray())
+}
+
+function Read-WebCacheFile {
+    param(
+        [Parameter(Mandatory = $true)][IO.FileInfo]$File,
+        [Parameter(Mandatory = $true)][ValidateSet("hk4e", "hkrpg", "nap")][string]$Game,
+        [Parameter(Mandatory = $true)][long]$MaximumBytes,
+        [string]$DiagnosticId = ""
+    )
+
+    try {
+        $bytes = Read-SharedFileRange -Path $File.FullName -MaximumBytes $MaximumBytes
+    } catch {
+        Write-RunLog -Level Warning -Event "sync.discovery.cache_read_failed" -DiagnosticId $DiagnosticId -Game $Game -Code $_.Exception.GetType().Name -Details ([ordered]@{
+            fileRole = $File.Name
+        })
+        return $null
+    }
+    $entry = [pscustomobject]@{
+        Name = $File.Name
+        Bytes = $bytes
+        # ISO-8859-1 maps each byte to one character: text offsets are byte offsets.
+        Text = [Text.Encoding]::GetEncoding(28591).GetString($bytes)
+        BlockSize = 0
+        Number = 0
+    }
+    if (($File.Name -match '^data_') -and ($bytes.Length -gt 8192) -and ([BitConverter]::ToUInt32($bytes, 0) -eq 3238316739)) {
+        # Block-file magic 0xC104CAC3, then version, file number and block size.
+        $entry.Number = [int][BitConverter]::ToInt16($bytes, 8)
+        $entry.BlockSize = [BitConverter]::ToInt32($bytes, 12)
+    }
+    return $entry
+}
+
+function Get-CacheDirectoryGachaUrls {
+    param(
+        [Parameter(Mandatory = $true)][string]$Directory,
+        [Parameter(Mandatory = $true)][ValidateSet("hk4e", "hkrpg", "nap")][string]$Game,
+        [Parameter(Mandatory = $true)][long]$MaximumBytes,
+        [string]$DiagnosticId = ""
+    )
+
+    $results = New-Object System.Collections.ArrayList
+    $filesRead = 0
+    $remaining = $MaximumBytes
+    $files = @(Get-ChildItem -LiteralPath $Directory -File -ErrorAction SilentlyContinue)
+    $blockFiles = @($files | Where-Object { $_.Name -match '^data_[0-9]{1,3}$' } | Sort-Object Name)
+    # Response bodies seldom hold a link, but a future webview may keep its keys
+    # in other files, so the newest small ones are the fallback.
+    $otherFiles = @($files | Where-Object { ($_.Name -notmatch '^(?:data_[0-9]{1,3}|index)$') -and ($_.Length -le 4MB) } |
+        Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 24)
+
+    foreach ($group in @("block", "other")) {
+        if (($group -eq "other") -and ($results.Count -gt 0)) { break }
+        $loaded = New-Object System.Collections.ArrayList
+        foreach ($file in $(if ($group -eq "block") { $blockFiles } else { $otherFiles })) {
+            if ($remaining -le 0) { break }
+            $entry = Read-WebCacheFile -File $file -Game $Game -MaximumBytes ([Math]::Min(64MB, $remaining)) -DiagnosticId $DiagnosticId
+            if ($null -eq $entry) { continue }
+            $filesRead++
+            $remaining -= $entry.Bytes.Length
+            [void]$loaded.Add($entry)
+        }
+
+        $indexFiles = @($loaded | Where-Object { $_.BlockSize -eq 256 })
+        foreach ($source in $loaded) {
+            foreach ($found in @(Find-GachaUrlsInText -Text $source.Text -Game $Game -Maximum 64 -Raw)) {
+                $observedAt = $null
+                foreach ($offset in $found.Offsets) {
+                    $observedAt = Get-ChromiumEntryTime -BlockFile $source -Offset $offset -IndexFiles $indexFiles
+                    if ($null -ne $observedAt) { break }
+                }
+                [void]$results.Add([pscustomobject]@{
+                    Captured = $found.Captured
+                    ObservedAt = if ($null -ne $observedAt) { $observedAt } else { [DateTime]::MinValue }
+                    TimeKnown = ($null -ne $observedAt)
+                    SourceKind = "web_cache"
+                    FileRole = $source.Name
+                })
+            }
+        }
+    }
+    return [pscustomobject]@{
+        Candidates = @($results.ToArray())
+        Files = $filesRead
+        Bytes = ($MaximumBytes - $remaining)
+    }
+}
+
+function Find-GachaUrlCandidates {
     param(
         [Parameter(Mandatory = $true)][ValidateSet("hk4e", "hkrpg", "nap")][string]$Game,
         [string]$DiagnosticId = ""
@@ -2190,14 +3164,15 @@ function Find-CapturedGachaUrl {
     $logs = @(Get-StandardGameLogs -Game $Game)
     $dataPaths = New-Object System.Collections.ArrayList
     $seenDataPaths = @{}
-    $remainingBudget = 192MB
+    $found = New-Object System.Collections.ArrayList
+    $remainingBudget = 384MB
     Write-RunLog -Level Info -Event "sync.discovery.started" -DiagnosticId $DiagnosticId -Game $Game -Details ([ordered]@{
         logsSeen = $logs.Count
     })
 
     foreach ($log in $logs) {
         if ($remainingBudget -le 0) { break }
-        $limit = [Math]::Min(8MB, $remainingBudget)
+        $limit = [Math]::Min(32MB, $remainingBudget)
         try {
             $text = Read-BoundedFileSampleText -Path $log.FullName -MaximumBytes $limit
         } catch {
@@ -2208,32 +3183,26 @@ function Find-CapturedGachaUrl {
         }
         $remainingBudget -= [Math]::Min([long]$log.Length, [long]$limit)
 
-        $captured = Find-ValidGachaUrlInText -Text $text -Game $Game
-        if ($null -ne $captured) {
-            Write-RunLog -Level Info -Event "sync.discovery.matched" -DiagnosticId $DiagnosticId -Game $Game -Details ([ordered]@{
-                sourceKind = "player_log"
-                fileRole = $log.Name
-                endpointClass = $captured.Uri.DnsSafeHost
+        foreach ($match in @(Find-GachaUrlsInText -Text $text -Game $Game)) {
+            # A log line has no usable time of its own. The last write is the
+            # latest moment the link can have been opened.
+            [void]$found.Add([pscustomobject]@{
+                Captured = $match.Captured
+                ObservedAt = $log.LastWriteTimeUtc
+                TimeKnown = $false
+                SourceKind = "player_log"
+                FileRole = $log.Name
             })
-            return $captured
         }
-
         foreach ($dataPath in @(Get-ValidatedDataPathsFromLog -Text $text -Game $Game)) {
-            if (-not $seenDataPaths.ContainsKey($dataPath)) {
-                $seenDataPaths[$dataPath] = $true
-                [void]$dataPaths.Add($dataPath)
-            }
+            Add-UniquePath -List $dataPaths -Seen $seenDataPaths -Path $dataPath
         }
     }
 
     foreach ($dataPath in @(Get-DefaultInstallDataPaths -Game $Game)) {
-        if (-not $seenDataPaths.ContainsKey($dataPath)) {
-            $seenDataPaths[$dataPath] = $true
-            [void]$dataPaths.Add($dataPath)
-        }
+        Add-UniquePath -List $dataPaths -Seen $seenDataPaths -Path $dataPath
     }
-
-    foreach ($dataPath in @($dataPaths.ToArray())) {
+    foreach ($dataPath in $dataPaths) {
         $parentLeaf = [IO.Path]::GetFileName((Split-Path -Parent $dataPath).TrimEnd('\', '/'))
         $leaf = [IO.Path]::GetFileName($dataPath.TrimEnd('\', '/'))
         Write-RunLog -Level Debug -Event "sync.discovery.data_path" -DiagnosticId $DiagnosticId -Game $Game -Details ([ordered]@{
@@ -2241,165 +3210,336 @@ function Find-CapturedGachaUrl {
         })
     }
 
-    $cacheFiles = @(Get-BoundedCacheCandidates -DataPaths @($dataPaths.ToArray()))
-    Write-RunLog -Level Info -Event "sync.discovery.cache_candidates" -DiagnosticId $DiagnosticId -Game $Game -Details ([ordered]@{
-        dataPathsSeen = $dataPaths.Count
-        cacheFilesSeen = $cacheFiles.Count
-    })
-    foreach ($cacheFile in $cacheFiles) {
+    $cacheFileCount = 0
+    foreach ($directory in @(Get-WebCacheDirectories -DataPaths @($dataPaths.ToArray()))) {
         if ($remainingBudget -le 0) { break }
-        $perFileLimit = if ($cacheFile.Name -match '^data_[0-9]+$') { 32MB } else { 8MB }
-        $limit = [Math]::Min($perFileLimit, $remainingBudget)
-        try {
-            $text = Read-BoundedFileTailText -Path $cacheFile.FullName -MaximumBytes $limit
-        } catch {
-            Write-RunLog -Level Warning -Event "sync.discovery.cache_read_failed" -DiagnosticId $DiagnosticId -Game $Game -Code $_.Exception.GetType().Name -Details ([ordered]@{
-                fileRole = $cacheFile.Name
-            })
-            continue
-        }
-        $remainingBudget -= [Math]::Min([long]$cacheFile.Length, [long]$limit)
-        $captured = Find-ValidGachaUrlInText -Text $text -Game $Game
-        if ($null -ne $captured) {
-            Write-RunLog -Level Info -Event "sync.discovery.matched" -DiagnosticId $DiagnosticId -Game $Game -Details ([ordered]@{
-                sourceKind = "web_cache"
-                fileRole = $cacheFile.Name
-                endpointClass = $captured.Uri.DnsSafeHost
-            })
-            return $captured
-        }
+        $cache = Get-CacheDirectoryGachaUrls -Directory $directory -Game $Game -MaximumBytes $remainingBudget -DiagnosticId $DiagnosticId
+        $remainingBudget -= $cache.Bytes
+        $cacheFileCount += $cache.Files
+        foreach ($candidate in @($cache.Candidates)) { [void]$found.Add($candidate) }
     }
 
-    Write-RunLog -Level Warning -Event "sync.discovery.not_found" -DiagnosticId $DiagnosticId -Game $Game -Code "gacha_url_not_found" -Details ([ordered]@{
+    # The same link is usually in the log and in the cache. Keep one copy of
+    # each, preferring the cache's exact creation time over the log's bound.
+    $byAuthKey = @{}
+    foreach ($candidate in $found) {
+        $authKey = [string](Get-ObjectValue -Object $candidate.Captured.Query -Name "authkey" -Default "")
+        if ((-not $byAuthKey.ContainsKey($authKey)) -or ($candidate.TimeKnown -and (-not $byAuthKey[$authKey].TimeKnown))) {
+            $byAuthKey[$authKey] = $candidate
+        }
+    }
+    $candidates = @($byAuthKey.Values | Sort-Object -Property ObservedAt -Descending | Select-Object -First 8)
+
+    $details = [ordered]@{
         logsSeen = $logs.Count
         dataPathsSeen = $dataPaths.Count
-        cacheFilesSeen = $cacheFiles.Count
-    })
-    return $null
+        cacheFilesSeen = $cacheFileCount
+        linksSeen = $byAuthKey.Count
+    }
+    if ($candidates.Count -gt 0) {
+        $details["sourceKind"] = $candidates[0].SourceKind
+        $details["fileRole"] = $candidates[0].FileRole
+        if ($candidates[0].ObservedAt.Year -gt 2000) {
+            $details["newestAgeHours"] = [Math]::Round(([DateTime]::UtcNow - $candidates[0].ObservedAt).TotalHours, 1)
+        }
+        Write-RunLog -Level Info -Event "sync.discovery.matched" -DiagnosticId $DiagnosticId -Game $Game -Details $details
+    } else {
+        Write-RunLog -Level Warning -Event "sync.discovery.not_found" -DiagnosticId $DiagnosticId -Game $Game -Code "gacha_url_not_found" -Details $details
+    }
+    return [pscustomobject]@{
+        Candidates = $candidates
+        # Logs outlive an uninstalled game, so only its folder counts.
+        GameSeen = ($dataPaths.Count -gt 0)
+    }
+}
+
+function Read-GachaPool {
+    param(
+        [Parameter(Mandatory = $true)]$Client,
+        [Parameter(Mandatory = $true)]$Captured,
+        [Parameter(Mandatory = $true)]$Pool,
+        [Parameter(Mandatory = $true)][hashtable]$Known,
+        [Parameter(Mandatory = $true)][hashtable]$SkipAccounts,
+        [Parameter(Mandatory = $true)][System.Collections.IDictionary]$Progress,
+        [switch]$FullScan
+    )
+
+    $game = [string]$Captured.Game
+    $alias = [string](Get-ObjectValue -Object $Pool -Name "Alias" -Default "")
+    $records = New-Object System.Collections.ArrayList
+    $poolKeys = @{}
+    $accounts = @{}
+    $timezone = $null
+    $useFallback = $false
+    $skipped = $false
+    $endId = "0"
+    $pages = 0
+    $alreadyFetched = [int]$Progress["fetched"]
+    for ($page = 1; ($page -le 2000) -and (-not $skipped); $page++) {
+        if ($page -gt 1) { Wait-SyncDelay -Milliseconds 120 } else { Assert-SyncClientConnected }
+        $canFallBack = ($page -eq 1) -and ($alias -ne "")
+        $pageUri = New-GachaPageUri -Captured $Captured -PoolType $Pool.Type -PoolAlias $alias -EndId $endId -Fallback:$useFallback
+        $data = Invoke-GachaPage -Client $Client -Uri $pageUri -OptionalPool:([bool]$Pool.Optional -or $canFallBack)
+        $batch = Get-GachaPageItems -Data $data
+        if ($canFallBack -and ($batch.Items.Count -eq 0)) {
+            # Some game versions only answer to the short code.
+            $useFallback = $true
+            $pageUri = New-GachaPageUri -Captured $Captured -PoolType $Pool.Type -EndId $endId -Fallback
+            $data = Invoke-GachaPage -Client $Client -Uri $pageUri -OptionalPool:([bool]$Pool.Optional)
+            $batch = Get-GachaPageItems -Data $data
+        }
+        $pages++
+        if ($null -eq $timezone) { $timezone = Get-ObjectValue -Object $data -Name "region_time_zone" -Default $null }
+
+        $pageHadNew = $false
+        $lastId = ""
+        foreach ($item in $batch.Items) {
+            $uid = [string](Get-ObjectValue -Object $item -Name "uid" -Default "")
+            $id = [string](Get-ObjectValue -Object $item -Name "id" -Default "")
+            if ([string]::IsNullOrWhiteSpace($uid) -or [string]::IsNullOrWhiteSpace($id)) {
+                Throw-PublicError -Status 502 -Code "invalid_upstream_record" -Message "官方抽卡服務回傳了不完整的紀錄。"
+            }
+            $accounts[$uid] = $true
+            if ($SkipAccounts.ContainsKey($uid)) {
+                $skipped = $true
+                break
+            }
+            $lastId = $id
+            $key = "$uid|$id"
+            if ($Known.ContainsKey($key) -or $poolKeys.ContainsKey($key)) { continue }
+            $poolKeys[$key] = $true
+            [void]$records.Add([pscustomobject]@{
+                Uid = $uid
+                Record = Convert-ApiItemToRecord -Item $item -Game $game -PoolType ([string]$Pool.Type)
+            })
+            $pageHadNew = $true
+        }
+        if ($skipped) { break }
+
+        $Progress["page"] = $page
+        $Progress["fetched"] = $alreadyFetched + $records.Count
+        Send-SyncProgress -Details $Progress
+        if ($batch.Items.Count -eq 0) { break }
+        # Records arrive newest first, so a page of known records means the rest
+        # is stored already. A full scan reads on to fill gaps left by imports.
+        if ((-not $pageHadNew) -and (-not $FullScan)) { break }
+        if ($lastId -eq $endId) { break }
+        $endId = $lastId
+        if (($batch.Items.Count -lt 20) -and (-not $batch.Grouped)) { break }
+        if ($records.Count -gt 100000) {
+            Throw-PublicError -Status 413 -Code "sync_too_large" -Message "本次同步紀錄超過安全上限，請先匯入既有備份再重試。"
+        }
+    }
+    return [pscustomobject]@{
+        Records = $records.ToArray()
+        Accounts = @($accounts.Keys)
+        Timezone = $timezone
+        Skipped = $skipped
+        Pages = $pages
+    }
 }
 
 function Sync-OneGame {
     param(
         [Parameter(Mandatory = $true)]$Captured,
-        [Parameter(Mandatory = $true)]$BaseArchive
+        [Parameter(Mandatory = $true)]$BaseArchive,
+        [hashtable]$SkipAccounts = @{},
+        [switch]$FullScan
     )
 
     $game = [string]$Captured.Game
     $known = @{}
     foreach ($account in @($BaseArchive.$game)) {
+        $accountUid = [string]$account.uid
         foreach ($record in @($account.list)) {
-            if (($game -eq "hk4e") -and
-                [string]::IsNullOrWhiteSpace([string](Get-ObjectValue -Object $record -Name "item_id" -Default ""))) {
-                # Re-fetch unresolved legacy records in the forced supported
-                # language so a later sync can repair archives from any locale.
-                continue
-            }
-            $known["$game|$([string]$account.uid)|$([string]$record.id)"] = $true
+            # Re-fetch unresolved Genshin records in the forced supported
+            # language so a later sync can repair archives from any locale.
+            if (($game -eq "hk4e") -and [string]::IsNullOrWhiteSpace([string]$record.item_id)) { continue }
+            $known["$accountUid|$([string]$record.id)"] = $true
         }
     }
-    $newKeys = @{}
+
     $accountLists = @{}
-    $client = New-PrivateHttpClient
-    $pageCount = 0
+    $accounts = @{}
+    $timezone = $null
     $newCount = 0
+    $pageCount = 0
+    $unresolved = 0
+    $skipped = $false
+    $failure = $null
+    $client = New-PrivateHttpClient
     try {
-        foreach ($pool in @(Get-GachaPools -Game $game)) {
-            $endId = "0"
-            $previousEndId = ""
-            $useFallback = $false
-            $hasFallback = [bool](Get-ObjectValue -Object $pool -Name "HasFallback" -Default $false)
-            for ($page = 1; $page -le 1000; $page++) {
-                $pageUri = New-GachaPageUri -Captured $Captured -PoolType $pool.Type -Page $page -EndId $endId -Fallback:$useFallback
-                $data = Invoke-GachaPage -Client $client -Uri $pageUri -OptionalPool:([bool]$pool.Optional)
-                if (($null -eq $data) -and $hasFallback -and (-not $useFallback)) {
-                    $useFallback = $true
-                    $pageUri = New-GachaPageUri -Captured $Captured -PoolType $pool.Type -Page $page -EndId $endId -Fallback
-                    $data = Invoke-GachaPage -Client $client -Uri $pageUri -OptionalPool:([bool]$pool.Optional)
+        $pools = @(Get-GachaPools -Game $game)
+        $pools = @($pools) + @(Get-AnnouncedGachaPools -Client $client -Captured $Captured -KnownTypes @($pools | ForEach-Object { $_.Type }))
+        $poolIndex = 0
+        foreach ($pool in $pools) {
+            $poolIndex++
+            $progress = [ordered]@{
+                phase = "fetch"
+                game = $game
+                pool = [string]$pool.Type
+                poolIndex = $poolIndex
+                poolCount = $pools.Count
+                page = 0
+                fetched = $newCount
+            }
+            Send-SyncProgress -Details $progress
+            try {
+                $read = Read-GachaPool -Client $client -Captured $Captured -Pool $pool -Known $known -SkipAccounts $SkipAccounts -Progress $progress -FullScan:$FullScan
+            } catch {
+                $failure = Get-PublicErrorInfo -ErrorRecord $_
+                if (($failure.Code -eq "sync_cancelled") -or ($newCount -eq 0)) { throw }
+                # The pools before this one are complete, so keep them. This one
+                # is dropped as a whole: storing only its newest pages would end
+                # the next sync early and leave a permanent gap.
+                Write-InternalErrorLog -ErrorRecord $_ -Operation "pool_$($pool.Type)" -Game $game
+                break
+            }
+            $pageCount += $read.Pages
+            foreach ($uid in $read.Accounts) { $accounts[[string]$uid] = $true }
+            if ($null -eq $timezone) { $timezone = $read.Timezone }
+            if ($read.Skipped) {
+                $skipped = $true
+                break
+            }
+            foreach ($entry in $read.Records) {
+                if (-not $accountLists.ContainsKey($entry.Uid)) {
+                    $accountLists[$entry.Uid] = New-Object System.Collections.ArrayList
                 }
-                if ($null -eq $data) {
-                    break
-                }
-                $items = @(Get-ObjectValue -Object $data -Name "list" -Default @())
-                if (($items.Count -eq 0) -and $hasFallback -and (-not $useFallback)) {
-                    $useFallback = $true
-                    $pageUri = New-GachaPageUri -Captured $Captured -PoolType $pool.Type -Page $page -EndId $endId -Fallback
-                    $data = Invoke-GachaPage -Client $client -Uri $pageUri -OptionalPool:([bool]$pool.Optional)
-                    if ($null -eq $data) {
-                        break
-                    }
-                    $items = @(Get-ObjectValue -Object $data -Name "list" -Default @())
-                }
-                $pageCount++
-                if ($items.Count -eq 0) {
-                    break
-                }
-
-                $pageHadNew = $false
-                $lastId = ""
-                foreach ($item in $items) {
-                    $uid = [string](Get-ObjectValue -Object $item -Name "uid" -Default "")
-                    $id = [string](Get-ObjectValue -Object $item -Name "id" -Default "")
-                    if ([string]::IsNullOrWhiteSpace($uid) -or [string]::IsNullOrWhiteSpace($id)) {
-                        Throw-PublicError -Status 502 -Code "invalid_upstream_record" -Message "官方抽卡服務回傳了不完整的紀錄。"
-                    }
-                    $lastId = $id
-                    $key = "$game|$uid|$id"
-                    if ($known.ContainsKey($key) -or $newKeys.ContainsKey($key)) {
-                        continue
-                    }
-
-                    $record = Convert-ApiItemToRecord -Item $item -Game $game -PoolType ([string]$pool.Type)
-                    if (-not $accountLists.ContainsKey($uid)) {
-                        $accountLists[$uid] = New-Object System.Collections.ArrayList
-                    }
-                    [void]$accountLists[$uid].Add($record)
-                    $newKeys[$key] = $true
-                    $newCount++
-                    $pageHadNew = $true
-                    if ($newCount -gt 100000) {
-                        Throw-PublicError -Status 413 -Code "sync_too_large" -Message "本次同步紀錄超過安全上限，請先匯入既有備份再重試。"
-                    }
-                }
-
-                if (-not $pageHadNew) {
-                    break
-                }
-                if ([string]::IsNullOrWhiteSpace($lastId) -or ($lastId -eq $previousEndId)) {
-                    break
-                }
-                $previousEndId = $lastId
-                $endId = $lastId
-                if ($items.Count -lt 20) {
-                    break
-                }
-                Start-Sleep -Milliseconds 120
+                [void]$accountLists[$entry.Uid].Add($entry.Record)
+                if ([string]::IsNullOrWhiteSpace([string]$entry.Record.item_id)) { $unresolved++ }
+                $newCount++
             }
         }
     } finally {
         $client.Dispose()
     }
 
-    $incoming = New-EmptyArchive
-    $accounts = New-Object System.Collections.ArrayList
-    $timezone = Get-RegionTimezone -Region ([string]$Captured.Region)
+    $offset = 0
+    if (($null -eq $timezone) -or (-not [int]::TryParse([string]$timezone, [ref]$offset)) -or ($offset -lt -12) -or ($offset -gt 14)) {
+        $offset = Get-RegionTimezone -Region ([string]$Captured.Region)
+    }
     $archiveLanguage = [string]$Captured.Lang
     if ($game -eq "hk4e") {
         $archiveLanguage = if ($Captured.Uri.DnsSafeHost.EndsWith(".mihoyo.com", [StringComparison]::OrdinalIgnoreCase)) { "zh-cn" } else { "zh-tw" }
     }
+    $incoming = New-EmptyArchive
+    $incomingAccounts = New-Object System.Collections.ArrayList
     foreach ($uid in @($accountLists.Keys | Sort-Object)) {
-        [void]$accounts.Add([pscustomobject][ordered]@{
+        [void]$incomingAccounts.Add([pscustomobject][ordered]@{
             uid = [string]$uid
-            timezone = $timezone
+            timezone = $offset
             lang = $archiveLanguage
             list = @(Sort-RecordList -Records @($accountLists[$uid].ToArray()))
         })
     }
-    $incoming.$game = @($accounts.ToArray())
+    $incoming.$game = @($incomingAccounts.ToArray())
     return [pscustomobject][ordered]@{
         Archive = $incoming
         Game = $game
+        Accounts = @($accounts.Keys)
         NewRecords = $newCount
         Pages = $pageCount
+        Unresolved = $unresolved
+        Skipped = $skipped
+        Failure = $failure
+    }
+}
+
+function Invoke-GameSync {
+    param(
+        [Parameter(Mandatory = $true)][string]$Game,
+        [Parameter(Mandatory = $true)][object[]]$Candidates,
+        [Parameter(Mandatory = $true)]$BaseArchive,
+        [switch]$FullScan,
+        [string]$DiagnosticId = ""
+    )
+
+    $working = $BaseArchive
+    $accounts = @{}
+    $added = 0
+    $pages = 0
+    $unresolved = 0
+    $succeeded = 0
+    $extraChecks = 0
+    $problem = $null
+    $refused = $null
+    foreach ($candidate in $Candidates) {
+        $authKey = [string](Get-ObjectValue -Object $candidate.Captured.Query -Name "authkey" -Default "")
+        if ($succeeded -gt 0) {
+            # A link lives for 24 hours. Another one from that time may belong to
+            # a second account of the same game, so check a few of them as well.
+            if ($extraChecks -ge 3) { break }
+            if (([DateTime]::UtcNow - $candidate.ObservedAt).TotalHours -gt 24) { continue }
+            if ($script:LinkAccounts.ContainsKey($authKey) -and $accounts.ContainsKey([string]$script:LinkAccounts[$authKey])) { continue }
+            $extraChecks++
+        }
+
+        try {
+            $sync = Sync-OneGame -Captured $candidate.Captured -BaseArchive $working -SkipAccounts $accounts -FullScan:$FullScan
+        } catch {
+            $info = Get-PublicErrorInfo -ErrorRecord $_
+            if ($info.Code -eq "sync_cancelled") { throw }
+            Write-InternalErrorLog -ErrorRecord $_ -Operation "sync_link" -DiagnosticId $DiagnosticId -Game $Game
+            Write-RunLog -Level Warning -Event "sync.link.failed" -DiagnosticId $DiagnosticId -Game $Game -Code $info.Code -Details ([ordered]@{
+                sourceKind = [string]$candidate.SourceKind
+                extraLink = ($succeeded -gt 0)
+            })
+            if ($info.Code -in @("gacha_url_expired", "gacha_url_invalid")) {
+                if ($null -eq $refused) { $refused = [pscustomobject]@{ Info = $info; Candidate = $candidate } }
+                continue
+            }
+            if ($succeeded -eq 0) { throw }
+            $problem = $info
+            continue
+        }
+
+        foreach ($uid in $sync.Accounts) {
+            $accounts[[string]$uid] = $true
+            $script:LinkAccounts[$authKey] = [string]$uid
+        }
+        $pages += [int]$sync.Pages
+        if ($sync.Skipped) { continue }
+        $succeeded++
+        $unresolved += [int]$sync.Unresolved
+        if ($null -ne $sync.Failure) { $problem = $sync.Failure }
+        if ([int]$sync.NewRecords -gt 0) {
+            $merge = Merge-UigfArchives -Base $working -Incoming $sync.Archive
+            $working = $merge.Archive
+            $added += [int]$merge.Added
+        }
+    }
+
+    if ($succeeded -eq 0) {
+        $message = [string]$refused.Info.Message
+        if (($refused.Candidate.SourceKind -ne "manual") -and ($refused.Candidate.ObservedAt.Year -gt 2000)) {
+            $opened = $refused.Candidate.ObservedAt.ToLocalTime().ToString("yyyy/MM/dd HH:mm", [Globalization.CultureInfo]::InvariantCulture)
+            $message = "找到的抽卡網址已過期（最近一次約在 $opened 開啟，網址只有 24 小時效期）。請在遊戲內重新開啟抽卡紀錄，再回來同步。"
+        }
+        Throw-PublicError -Status ([int]$refused.Info.Status) -Code ([string]$refused.Info.Code) -Message $message
+    }
+
+    $result = [ordered]@{
+        game = $Game
+        status = if ($null -eq $problem) { "synced" } else { "partial" }
+        added = $added
+        pages = $pages
+        accounts = $accounts.Count
+        unresolved = $unresolved
+    }
+    if ($null -ne $problem) {
+        $result["error"] = [pscustomobject][ordered]@{ code = [string]$problem.Code; message = [string]$problem.Message }
+    }
+    Write-RunLog -Level Info -Event "sync.game.completed" -DiagnosticId $DiagnosticId -Game $Game -Details ([ordered]@{
+        status = $result.status
+        added = $added
+        pages = $pages
+        accounts = $accounts.Count
+        unresolved = $unresolved
+    })
+    return [pscustomobject]@{
+        Archive = $working
+        Result = [pscustomobject]$result
     }
 }
 
@@ -2421,118 +3561,107 @@ function Invoke-ArchiveSync {
         Throw-PublicError -Status 400 -Code "invalid_gacha_url" -Message "url 必須是文字。"
     }
     $url = [string]$urlValue
+    $fullScan = (Get-ObjectValue -Object $Body -Name "full" -Default $false) -eq $true
     $manualMode = -not [string]::IsNullOrWhiteSpace($url)
     $allGameAutomaticMode = (-not $manualMode) -and [string]::IsNullOrWhiteSpace($requestedGame)
 
-    $capturedItems = New-Object System.Collections.ArrayList
-    $resultByGame = @{}
-    $games = @("hk4e", "hkrpg", "nap")
     Write-RunLog -Level Info -Event "sync.started" -DiagnosticId $DiagnosticId -Details ([ordered]@{
         mode = if ($manualMode) { "manual" } elseif ($allGameAutomaticMode) { "automatic_all" } else { "automatic_one" }
         requestedGame = if ([string]::IsNullOrWhiteSpace($requestedGame)) { "all" } else { $requestedGame }
+        fullScan = $fullScan
     })
+
+    $candidatesByGame = @{}
+    $resultByGame = @{}
     if ($manualMode) {
-        [void]$capturedItems.Add((Resolve-CapturedGachaUrl -Url $url -RequestedGame $requestedGame))
+        $captured = Resolve-CapturedGachaUrl -Url $url -RequestedGame $requestedGame
+        $games = @([string]$captured.Game)
+        $candidatesByGame[$games[0]] = @([pscustomobject]@{
+            Captured = $captured
+            ObservedAt = [DateTime]::UtcNow
+            TimeKnown = $false
+            SourceKind = "manual"
+            FileRole = ""
+        })
     } else {
-        if (-not [string]::IsNullOrWhiteSpace($requestedGame)) {
-            $games = @($requestedGame)
-        }
+        $games = if ($allGameAutomaticMode) { @("hk4e", "hkrpg", "nap") } else { @($requestedGame) }
+        $scanFailed = $false
+        $gameSeen = $false
         foreach ($game in $games) {
+            Send-SyncProgress -Details ([ordered]@{ phase = "discover"; game = $game })
             try {
-                $captured = Find-CapturedGachaUrl -Game $game -DiagnosticId $DiagnosticId
+                $discovery = Find-GachaUrlCandidates -Game $game -DiagnosticId $DiagnosticId
             } catch {
+                # A crash here used to look exactly like "no link found".
                 $scanError = Get-PublicErrorInfo -ErrorRecord $_
+                Write-InternalErrorLog -ErrorRecord $_ -Operation "discovery" -DiagnosticId $DiagnosticId -Game $game
+                Write-RunLog -Level Warning -Event "sync.discovery.failed" -DiagnosticId $DiagnosticId -Game $game -Code $scanError.Code -Message $scanError.Message
+                $scanFailed = $true
                 $resultByGame[$game] = [pscustomobject][ordered]@{
                     game = $game
                     status = "scan_failed"
                     added = 0
                     pages = 0
-                    error = [pscustomobject][ordered]@{
-                        code = [string]$scanError.Code
-                        message = [string]$scanError.Message
-                    }
+                    error = [pscustomobject][ordered]@{ code = [string]$scanError.Code; message = [string]$scanError.Message }
                 }
-                Write-RunLog -Level Warning -Event "sync.discovery.failed" -DiagnosticId $DiagnosticId -Game $game -Code $scanError.Code -Message $scanError.Message
-                $captured = $null
+                continue
             }
-            if ($null -ne $captured) {
-                [void]$capturedItems.Add($captured)
-            } elseif (-not $resultByGame.ContainsKey($game)) {
-                $resultByGame[$game] = [pscustomobject][ordered]@{
-                    game = $game
-                    status = "not_found"
-                    added = 0
-                    pages = 0
-                }
+            if ([bool]$discovery.GameSeen) { $gameSeen = $true }
+            if (@($discovery.Candidates).Count -gt 0) {
+                $candidatesByGame[$game] = @($discovery.Candidates)
+            } else {
+                $resultByGame[$game] = [pscustomobject][ordered]@{ game = $game; status = "not_found"; added = 0; pages = 0 }
             }
         }
-        if ($capturedItems.Count -eq 0) {
-            Write-RunLog -Level Warning -Event "sync.failed" -DiagnosticId $DiagnosticId -Code "gacha_url_not_found" -Message "No usable captured URL was discovered."
-            Throw-PublicError -Status 404 -Code "gacha_url_not_found" -Message "未在標準遊戲紀錄／快取位置找到可用網址；請在遊戲內開啟抽卡紀錄頁後立即重試，或手動貼上網址。"
+        if ($candidatesByGame.Count -eq 0) {
+            if ($scanFailed) {
+                Throw-PublicError -Status 500 -Code "discovery_failed" -Message "搜尋遊戲紀錄時發生錯誤。請下載診斷記錄回報，或先手動貼上抽卡紀錄頁的網址。"
+            }
+            if (-not $gameSeen) {
+                Throw-PublicError -Status 404 -Code "game_not_found" -Message "在這台電腦找不到這款遊戲的安裝位置或紀錄檔。請先啟動一次遊戲並開啟抽卡紀錄頁，或手動貼上網址。"
+            }
+            Throw-PublicError -Status 404 -Code "gacha_url_not_found" -Message "找到了遊戲，但紀錄與快取中沒有抽卡網址。請在遊戲內開啟抽卡紀錄頁（等記錄顯示出來）後再同步，或手動貼上網址。"
         }
     }
 
     $working = $BaseArchive
-    $successfulSyncs = 0
+    $succeeded = 0
     $firstFailure = $null
-    foreach ($captured in $capturedItems) {
-        $capturedGame = [string]$captured.Game
+    foreach ($game in $games) {
+        if (-not $candidatesByGame.ContainsKey($game)) { continue }
         try {
-            $sync = Sync-OneGame -Captured $captured -BaseArchive $working
-            $merge = Merge-UigfArchives -Base $working -Incoming $sync.Archive
-            $working = $merge.Archive
-            $successfulSyncs++
-            $resultByGame[$capturedGame] = [pscustomobject][ordered]@{
-                game = [string]$sync.Game
-                status = "synced"
-                added = [int]$merge.Added
-                pages = [int]$sync.Pages
-            }
-            Write-RunLog -Level Info -Event "sync.game.completed" -DiagnosticId $DiagnosticId -Game $capturedGame -Details ([ordered]@{
-                added = [int]$merge.Added
-                pages = [int]$sync.Pages
-            })
+            $sync = Invoke-GameSync -Game $game -Candidates @($candidatesByGame[$game]) -BaseArchive $working -FullScan:$fullScan -DiagnosticId $DiagnosticId
+            $working = $sync.Archive
+            $succeeded++
+            $resultByGame[$game] = $sync.Result
         } catch {
             $syncError = Get-PublicErrorInfo -ErrorRecord $_
+            Write-InternalErrorLog -ErrorRecord $_ -Operation "sync_game" -DiagnosticId $DiagnosticId -Game $game
+            Write-RunLog -Level Warning -Event "sync.game.failed" -DiagnosticId $DiagnosticId -Game $game -Code $syncError.Code -Message $syncError.Message
+            if ((-not $allGameAutomaticMode) -or ($syncError.Code -eq "sync_cancelled")) { throw }
             if ($null -eq $firstFailure) { $firstFailure = $syncError }
-            Write-RunLog -Level Warning -Event "sync.game.failed" -DiagnosticId $DiagnosticId -Game $capturedGame -Code $syncError.Code -Message $syncError.Message
-            if (-not $allGameAutomaticMode) {
-                throw
-            }
-            $resultByGame[$capturedGame] = [pscustomobject][ordered]@{
-                game = $capturedGame
+            $resultByGame[$game] = [pscustomobject][ordered]@{
+                game = $game
                 status = "failed"
                 added = 0
                 pages = 0
-                error = [pscustomobject][ordered]@{
-                    code = [string]$syncError.Code
-                    message = [string]$syncError.Message
-                }
+                error = [pscustomobject][ordered]@{ code = [string]$syncError.Code; message = [string]$syncError.Message }
             }
         }
     }
-
-    if (($successfulSyncs -eq 0) -and ($null -ne $firstFailure)) {
+    if (($succeeded -eq 0) -and ($null -ne $firstFailure)) {
         Throw-PublicError -Status ([int]$firstFailure.Status) -Code ([string]$firstFailure.Code) -Message ([string]$firstFailure.Message)
     }
 
-    $resultItems = New-Object System.Collections.ArrayList
-    $resultOrder = if ($manualMode) { @($capturedItems | ForEach-Object { [string]$_.Game }) } else { $games }
-    foreach ($game in $resultOrder) {
-        if ($resultByGame.ContainsKey($game)) {
-            [void]$resultItems.Add($resultByGame[$game])
-        }
-    }
-
+    $results = @($games | Where-Object { $resultByGame.ContainsKey($_) } | ForEach-Object { $resultByGame[$_] })
     $script:LastSyncAt = [DateTime]::UtcNow
     Write-RunLog -Level Info -Event "sync.completed" -DiagnosticId $DiagnosticId -Details ([ordered]@{
-        gamesSucceeded = $successfulSyncs
-        gamesReported = $resultItems.Count
+        gamesSucceeded = $succeeded
+        gamesReported = $results.Count
     })
-
     return [pscustomobject][ordered]@{
         Archive = $working
-        Results = @($resultItems.ToArray())
+        Results = $results
         DiagnosticId = $DiagnosticId
     }
 }
@@ -2568,6 +3697,7 @@ function Handle-ApiRequest {
                 }
             }
             archive = Get-ArchiveStatusStatistics
+            recovery = $script:ArchiveRecovery
         })
         return
     }
@@ -2580,7 +3710,9 @@ function Handle-ApiRequest {
     }
 
     if (($Method -eq "GET") -and ($Path -eq "/api/archive")) {
-        Write-JsonResponse -Context $Context -Value (Read-Archive)
+        Test-RequestOrigin -Request $Context.Request
+        $bytes = $script:Utf8NoBom.GetBytes((Get-ArchiveJson))
+        Write-ResponseBytes -Context $Context -Status 200 -ContentType "application/json; charset=utf-8" -Bytes $bytes -NoStore
         return
     }
 
@@ -2604,65 +3736,42 @@ function Handle-ApiRequest {
     if (($Method -eq "POST") -and ($Path -eq "/api/import")) {
         Test-RequestOrigin -Request $Context.Request
         $body = Read-RequestJson -Request $Context.Request -MaximumBytes $script:MaxImportBytes
-        $document = Get-ImportDocument -Body $body
-        $incoming = ConvertTo-NormalizedArchive -Document $document
-        $incomingRepair = Repair-GenshinItemIds -Archive $incoming
-        if ([int]$incomingRepair.Unresolved -gt 0) {
-            Throw-PublicError -Status 409 -Code "unresolved_item_id" -Message "匯入檔含有尚未收錄於離線索引的原神項目；請先更新星塵檔案。"
-        }
-        $incoming = $incomingRepair.Archive
-        $base = Read-Archive
-        $merge = Merge-UigfArchives -Base $base -Incoming $incoming
-        Save-Archive -Archive $merge.Archive
-        Write-RunLog -Level Info -Event "archive.import.completed" -DiagnosticId ([string]$Context.DiagnosticId) -Details ([ordered]@{
-            added = [int]$merge.Added
-            total = [int]$merge.Total
-        })
-        Write-JsonResponse -Context $Context -Value ([pscustomobject][ordered]@{
-            ok = $true
-            added = [int]$merge.Added
-            addedByGame = $merge.AddedByGame
-            total = [int]$merge.Total
-            archive = Get-ArchiveStatistics -Archive $merge.Archive
-        })
+        $result = Import-ArchiveDocument -Document (Get-ImportDocument -Body $body) -DiagnosticId ([string]$Context.DiagnosticId)
+        Write-JsonResponse -Context $Context -Value ([pscustomobject]$result)
+        return
+    }
+
+    if (($Method -eq "POST") -and ($Path -eq "/api/import/previous")) {
+        Test-RequestOrigin -Request $Context.Request
+        $result = Import-PreviousArchives -DiagnosticId ([string]$Context.DiagnosticId)
+        Write-JsonResponse -Context $Context -Value ([pscustomobject]$result)
         return
     }
 
     if (($Method -eq "POST") -and ($Path -eq "/api/sync")) {
         Test-RequestOrigin -Request $Context.Request
-        $body = Read-RequestJson -Request $Context.Request -MaximumBytes $script:MaxSyncBodyBytes
-        $base = Read-Archive
-        $sync = Invoke-ArchiveSync -Body $body -BaseArchive $base -DiagnosticId ([string]$Context.DiagnosticId)
-        Save-Archive -Archive $sync.Archive
-        $added = 0
-        foreach ($item in @($sync.Results)) {
-            $added += [int]$item.added
-        }
-        Write-JsonResponse -Context $Context -Value ([pscustomobject][ordered]@{
-            ok = $true
-            diagnosticId = [string]$sync.DiagnosticId
-            added = $added
-            results = $sync.Results
-            archive = Get-ArchiveStatistics -Archive $sync.Archive
-        })
+        Invoke-SyncRequest -Context $Context
+        return
+    }
+
+    if (($Method -eq "POST") -and ($Path -eq "/api/metadata/update")) {
+        Test-RequestOrigin -Request $Context.Request
+        Write-JsonResponse -Context $Context -Value (Update-GenshinItemMap -DiagnosticId ([string]$Context.DiagnosticId))
         return
     }
 
     if (($Method -eq "GET") -and ($Path -eq "/api/export/uigf")) {
+        Test-RequestOrigin -Request $Context.Request
         $archive = Read-Archive
-        Assert-ArchiveExportable -Archive $archive
-        $archive.info.export_timestamp = [string](Get-UnixTimestamp)
-        $archive.info.export_app = $script:ServiceName
-        $archive.info.export_app_version = $script:ServiceVersion
-        $archive.info.version = $script:UigfVersion
-        $json = $archive | ConvertTo-Json -Depth 32
-        $bytes = $script:Utf8NoBom.GetBytes($json)
+        $export = Get-ExportDocument -Archive $archive
+        $bytes = $script:Utf8NoBom.GetBytes(($export | ConvertTo-Json -Depth 32))
         $fileName = "StarDustArchive-UIGF-v4.2-$([DateTime]::Now.ToString('yyyyMMdd-HHmmss')).json"
         Write-ResponseBytes -Context $Context -Status 200 -ContentType "application/json; charset=utf-8" -Bytes $bytes -FileName $fileName -NoStore
         return
     }
 
     if (($Method -eq "GET") -and ($Path -eq "/api/export/csv")) {
+        Test-RequestOrigin -Request $Context.Request
         $bytes = Convert-ArchiveToCsvBytes -Archive (Read-Archive)
         $fileName = "StarDustArchive-$([DateTime]::Now.ToString('yyyyMMdd-HHmmss')).csv"
         Write-ResponseBytes -Context $Context -Status 200 -ContentType "text/csv; charset=utf-8" -Bytes $bytes -FileName $fileName -NoStore
@@ -2704,8 +3813,90 @@ function Handle-Request {
         }
         Write-StaticFile -Context $Context -Path $path
     } catch {
+        Write-InternalErrorLog -ErrorRecord $_ -Operation "request" -DiagnosticId ([string]$Context.DiagnosticId)
         $info = Get-PublicErrorInfo -ErrorRecord $_
-        Write-ErrorResponse -Context $Context -Info $info
+        if ([bool]$Context.ResponseSent) {
+            # A second response head would corrupt the first one.
+            Close-HttpContext -Context $Context
+        } else {
+            Write-ErrorResponse -Context $Context -Info $info
+        }
+    }
+}
+
+function Invoke-ClientConnection {
+    param([Parameter(Mandatory = $true)][Net.Sockets.TcpClient]$Client)
+
+    $stream = $null
+    $context = $null
+    try {
+        $stream = $Client.GetStream()
+        $context = Read-TcpHttpContext -Client $Client -Stream $stream
+        Handle-Request -Context $context
+    } catch {
+        $info = Get-PublicErrorInfo -ErrorRecord $_
+        if ($null -eq $context) {
+            $context = [pscustomobject][ordered]@{
+                Client = $Client
+                Stream = $stream
+                ResponseSent = $false
+                DiagnosticId = New-DiagnosticId
+                Request = [pscustomobject]@{ HttpMethod = "GET" }
+            }
+        }
+        if (($null -ne $stream) -and (-not $context.ResponseSent)) {
+            Write-ErrorResponse -Context $context -Info $info
+        } else {
+            Close-HttpContext -Context $context
+        }
+    }
+}
+
+function Invoke-ServiceLoop {
+    param([Parameter(Mandatory = $true)][Net.Sockets.TcpListener]$Listener)
+
+    # Browsers open spare connections and leave them silent. Reading from one at
+    # once would hold up every other request until it timed out, so a connection
+    # is only served when it already has something to read.
+    $waiting = New-Object System.Collections.ArrayList
+    while ($script:Running) {
+        $readable = New-Object System.Collections.ArrayList
+        if ($waiting.Count -lt 48) { [void]$readable.Add($Listener.Server) }
+        foreach ($entry in $waiting) { [void]$readable.Add($entry.Client.Client) }
+        [Net.Sockets.Socket]::Select($readable, $null, $null, 1000000)
+
+        if ($readable.Contains($Listener.Server)) {
+            try {
+                $client = $Listener.AcceptTcpClient()
+                $client.NoDelay = $true
+                $client.ReceiveTimeout = 15000
+                $client.SendTimeout = 30000
+                [void]$waiting.Add([pscustomobject]@{ Client = $client; AcceptedAt = [DateTime]::UtcNow })
+            } catch {
+                # The browser gave up first. That must not end the service.
+                Write-InternalErrorLog -ErrorRecord $_ -Operation "accept"
+            }
+        }
+
+        $stillWaiting = New-Object System.Collections.ArrayList
+        foreach ($entry in $waiting) {
+            if (-not $script:Running) {
+                try { $entry.Client.Close() } catch { }
+            } elseif ($readable.Contains($entry.Client.Client)) {
+                $available = 0
+                try { $available = $entry.Client.Available } catch { }
+                if ($available -gt 0) {
+                    Invoke-ClientConnection -Client $entry.Client
+                } else {
+                    try { $entry.Client.Close() } catch { }
+                }
+            } elseif (([DateTime]::UtcNow - $entry.AcceptedAt).TotalSeconds -gt 60) {
+                try { $entry.Client.Close() } catch { }
+            } else {
+                [void]$stillWaiting.Add($entry)
+            }
+        }
+        $waiting = $stillWaiting
     }
 }
 
@@ -2723,7 +3914,7 @@ function Start-StarDustArchiveService {
         $listener.Start(16)
     } catch {
         Write-RunLog -Level Error -Event "listener.bind_failed" -Code "listen_failed" -Message $_.Exception.Message
-        Throw-PublicError -Status 500 -Code "listen_failed" -Message "無法啟動 127.0.0.1:27183；請確認連接埠未被占用，或以系統管理員身分執行一次。"
+        Throw-PublicError -Status 500 -Code "listen_failed" -Message "無法啟動 127.0.0.1:27183；請確認連接埠沒有被其他程式占用，再重新開啟。"
     }
 
     Write-RunLog -Level Info -Event "service.started" -Details ([ordered]@{
@@ -2753,36 +3944,7 @@ function Start-StarDustArchiveService {
     }
 
     try {
-        while ($script:Running) {
-            $client = $null
-            $stream = $null
-            $context = $null
-            try {
-                $client = $listener.AcceptTcpClient()
-                $client.NoDelay = $true
-                $client.ReceiveTimeout = 15000
-                $client.SendTimeout = 30000
-                $stream = $client.GetStream()
-                $context = Read-TcpHttpContext -Client $client -Stream $stream
-                Handle-Request -Context $context
-            } catch {
-                $info = Get-PublicErrorInfo -ErrorRecord $_
-                if ($null -eq $context) {
-                    $context = [pscustomobject][ordered]@{
-                        Client = $client
-                        Stream = $stream
-                        ResponseSent = $false
-                        DiagnosticId = New-DiagnosticId
-                        Request = [pscustomobject]@{ HttpMethod = "GET" }
-                    }
-                }
-                if (($null -ne $stream) -and (-not $context.ResponseSent)) {
-                    Write-ErrorResponse -Context $context -Info $info
-                } else {
-                    Close-HttpContext -Context $context
-                }
-            }
-        }
+        Invoke-ServiceLoop -Listener $listener
     } finally {
         $listener.Stop()
         Write-RunLog -Level Info -Event "service.stopped"
@@ -2793,7 +3955,10 @@ try {
     Start-StarDustArchiveService
 } catch {
     $public = Get-PublicErrorInfo -ErrorRecord $_
+    Write-InternalErrorLog -ErrorRecord $_ -Operation "start"
     Write-RunLog -Level Error -Event "service.crashed" -Code $public.Code -Message $public.Message
-    Write-Error $public.Message
+    # The desktop window shows this line, so it must be the plain message.
+    try { [Console]::OutputEncoding = $script:Utf8NoBom } catch { }
+    [Console]::Error.WriteLine($public.Message)
     exit 1
 }

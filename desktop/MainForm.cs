@@ -3,7 +3,9 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
+using System.Net;
 using System.Net.Http;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -18,10 +20,11 @@ namespace StarDustArchive.Desktop
 {
     internal sealed class MainForm : Form
     {
+        private const int ServicePort = 27183;
         private const string ServiceOrigin = "http://127.0.0.1:27183";
         private const string StatusUrl = ServiceOrigin + "/api/status";
         private const string ShutdownUrl = ServiceOrigin + "/api/shutdown";
-        private const string ServiceVersion = "1.1.1";
+        private const string ServiceVersion = "1.2.0";
         private const string WebView2DownloadUrl = "https://developer.microsoft.com/microsoft-edge/webview2/";
 
         private readonly string applicationRoot;
@@ -30,8 +33,7 @@ namespace StarDustArchive.Desktop
         private readonly string logFolderPath;
         private readonly HttpClient httpClient;
         private readonly CancellationTokenSource lifetime;
-        private readonly StringBuilder serviceOutput;
-        private readonly object serviceOutputLock;
+        private readonly StringBuilder serviceErrors;
 
         private WebView2 webView;
         private Panel statusPanel;
@@ -43,6 +45,8 @@ namespace StarDustArchive.Desktop
         private Button diagnosticsButton;
         private Process serviceProcess;
         private ProcessJob processJob;
+        private Task browserStart;
+        private Task serviceStop;
         private bool ownsService;
         private bool serviceAttached;
         private bool shutdownInProgress;
@@ -58,8 +62,7 @@ namespace StarDustArchive.Desktop
             staticIndexPath = Path.Combine(applicationRoot, "release", "app", "index.html");
             logFolderPath = Path.Combine(applicationRoot, "local", "data", "logs");
             lifetime = new CancellationTokenSource();
-            serviceOutput = new StringBuilder();
-            serviceOutputLock = new object();
+            serviceErrors = new StringBuilder();
             HttpClientHandler httpHandler = new HttpClientHandler();
             httpHandler.UseProxy = false;
             httpClient = new HttpClient(httpHandler);
@@ -86,6 +89,12 @@ namespace StarDustArchive.Desktop
 
         private void BuildWindow()
         {
+            // Every size below is meant for 100 % display scaling. Fonts follow the
+            // display on their own; without these lines nothing else would, which
+            // clipped the text and left the page a narrow window at 150 %.
+            SuspendLayout();
+            AutoScaleDimensions = new SizeF(96F, 96F);
+            AutoScaleMode = AutoScaleMode.Dpi;
             Text = "星塵檔案";
             StartPosition = FormStartPosition.CenterScreen;
             MinimumSize = new Size(940, 640);
@@ -149,7 +158,7 @@ namespace StarDustArchive.Desktop
 
             Label subtitle = new Label();
             subtitle.AutoSize = true;
-            subtitle.Location = new Point(115, 75);
+            subtitle.Location = new Point(115, 79);
             subtitle.Text = "本機抽卡檔案館";
             subtitle.Font = new Font("Microsoft JhengHei UI", 9, FontStyle.Regular);
             subtitle.ForeColor = Color.FromArgb(112, 118, 112);
@@ -183,7 +192,8 @@ namespace StarDustArchive.Desktop
             statusDetails = new Label();
             statusDetails.AutoSize = false;
             statusDetails.Location = new Point(44, 241);
-            statusDetails.Size = new Size(470, 35);
+            statusDetails.Size = new Size(470, 40);
+            statusDetails.AutoEllipsis = true;
             statusDetails.Font = new Font("Microsoft JhengHei UI", 8, FontStyle.Regular);
             statusDetails.ForeColor = Color.FromArgb(130, 134, 130);
             card.Controls.Add(statusDetails);
@@ -213,6 +223,19 @@ namespace StarDustArchive.Desktop
             diagnosticsButton.Visible = false;
             diagnosticsButton.Click += DiagnosticsButtonClicked;
             card.Controls.Add(diagnosticsButton);
+
+            ResumeLayout(false);
+            PerformLayout();
+            FitToScreen();
+        }
+
+        private void FitToScreen()
+        {
+            Rectangle area = Screen.FromPoint(Cursor.Position).WorkingArea;
+            MinimumSize = new Size(
+                Math.Min(MinimumSize.Width, area.Width),
+                Math.Min(MinimumSize.Height, area.Height));
+            Size = new Size(Math.Min(Width, area.Width), Math.Min(Height, area.Height));
         }
 
         private void CreateWebViewControl()
@@ -233,6 +256,7 @@ namespace StarDustArchive.Desktop
                 webView.Dispose();
             }
             CreateWebViewControl();
+            browserStart = null;
             if (statusPanel != null) statusPanel.BringToFront();
         }
 
@@ -255,27 +279,44 @@ namespace StarDustArchive.Desktop
             try
             {
                 ValidatePayload();
-                serviceAttached = await IsCompatibleServiceAsync();
+                // The browser engine and the service both take a moment to start, so
+                // start them together. A missing engine is known right away.
+                if (browserStart == null || browserStart.IsFaulted || browserStart.IsCanceled)
+                {
+                    browserStart = InitializeWebViewAsync();
+                }
+                if (browserStart.IsFaulted) await browserStart;
+
+                ServiceStatus running = IsServicePortListening() ? await ReadServiceStatusAsync() : null;
+                serviceAttached = IsCompatibleService(running);
                 if (!serviceAttached)
                 {
-                    if (await IsServicePortOccupiedAsync())
+                    if (IsStarDustService(running))
+                    {
+                        throw new InvalidOperationException(
+                            "另一個版本的星塵檔案（" + running.serviceVersion + "）還在背景執行。請先關閉它，或執行「停止星塵檔案.cmd」，再按重試。");
+                    }
+                    if (IsServicePortListening() && await IsServicePortOccupiedAsync())
                     {
                         throw new InvalidOperationException(
                             "本機連接埠 27183 正被其他程式使用，星塵檔案無法安全啟動。請關閉占用程式後重試。");
                     }
+                    lifetime.Token.ThrowIfCancellationRequested();
                     StartOwnedService();
                     await WaitForServiceAsync(lifetime.Token);
                     serviceAttached = true;
                 }
 
-                await InitializeWebViewAsync();
+                await browserStart;
                 webView.Visible = true;
                 webView.BringToFront();
                 statusPanel.Visible = false;
-                webView.Source = new Uri(ServiceOrigin + "/?desktop=1");
+                // Unlike the Source property, this also reloads after a retry.
+                webView.CoreWebView2.Navigate(ServiceOrigin + "/?desktop=1");
             }
             catch (WebViewRuntimeMissingException exception)
             {
+                if (shutdownInProgress || shutdownComplete) return;
                 missingWebViewRuntime = true;
                 ShowFailure(
                     "需要 Microsoft WebView2",
@@ -285,10 +326,12 @@ namespace StarDustArchive.Desktop
             }
             catch (Exception exception)
             {
+                // Closing the window during the start also ends up here.
+                if (shutdownInProgress || shutdownComplete) return;
                 ShowFailure(
                     "無法開啟星塵檔案",
                     exception.Message,
-                    GetSafeServiceDetails(),
+                    GetServiceFailureDetails(),
                     "重試");
             }
         }
@@ -305,28 +348,54 @@ namespace StarDustArchive.Desktop
             }
         }
 
-        private async Task<bool> IsCompatibleServiceAsync()
+        private static bool IsServicePortListening()
+        {
+            // Windows retries a connection to a closed port for two seconds before
+            // it gives up, but its own table of listeners answers at once.
+            try
+            {
+                foreach (IPEndPoint endpoint in IPGlobalProperties.GetIPGlobalProperties().GetActiveTcpListeners())
+                {
+                    if (endpoint.Port == ServicePort) return true;
+                }
+                return false;
+            }
+            catch (NetworkInformationException)
+            {
+                return true;
+            }
+        }
+
+        private async Task<ServiceStatus> ReadServiceStatusAsync()
         {
             try
             {
                 using (HttpResponseMessage response = await httpClient.GetAsync(StatusUrl))
                 {
-                    if (!response.IsSuccessStatusCode) return false;
+                    if (!response.IsSuccessStatusCode) return null;
                     string json = await response.Content.ReadAsStringAsync();
-                    JavaScriptSerializer serializer = new JavaScriptSerializer();
-                    ServiceStatus status = serializer.Deserialize<ServiceStatus>(json);
-                    return status != null
-                        && status.ok
-                        && status.staticReady
-                        && string.Equals(status.service, "StarDustArchive", StringComparison.Ordinal)
-                        && string.Equals(status.serviceVersion, ServiceVersion, StringComparison.Ordinal)
-                        && string.Equals(status.bind, "127.0.0.1:27183", StringComparison.Ordinal);
+                    return new JavaScriptSerializer().Deserialize<ServiceStatus>(json);
                 }
             }
             catch
             {
-                return false;
+                return null;
             }
+        }
+
+        private static bool IsStarDustService(ServiceStatus status)
+        {
+            return status != null
+                && status.ok
+                && string.Equals(status.service, "StarDustArchive", StringComparison.Ordinal)
+                && string.Equals(status.bind, "127.0.0.1:27183", StringComparison.Ordinal);
+        }
+
+        private static bool IsCompatibleService(ServiceStatus status)
+        {
+            return IsStarDustService(status)
+                && status.staticReady
+                && string.Equals(status.serviceVersion, ServiceVersion, StringComparison.Ordinal);
         }
 
         private static async Task<bool> IsServicePortOccupiedAsync()
@@ -335,7 +404,7 @@ namespace StarDustArchive.Desktop
             {
                 try
                 {
-                    Task connect = client.ConnectAsync("127.0.0.1", 27183);
+                    Task connect = client.ConnectAsync("127.0.0.1", ServicePort);
                     Task finished = await Task.WhenAny(connect, Task.Delay(350));
                     return finished == connect && client.Connected;
                 }
@@ -363,18 +432,21 @@ namespace StarDustArchive.Desktop
             start.WindowStyle = ProcessWindowStyle.Hidden;
             start.RedirectStandardOutput = true;
             start.RedirectStandardError = true;
+            // Keeps every byte for DecodeServiceText.
+            start.StandardErrorEncoding = Encoding.GetEncoding(28591);
 
             serviceProcess = new Process();
             serviceProcess.StartInfo = start;
             serviceProcess.EnableRaisingEvents = true;
-            serviceProcess.OutputDataReceived += ServiceOutputReceived;
-            serviceProcess.ErrorDataReceived += ServiceOutputReceived;
+            serviceProcess.ErrorDataReceived += ServiceErrorReceived;
             serviceProcess.Exited += ServiceProcessExited;
             if (!serviceProcess.Start())
             {
                 throw new InvalidOperationException("本機服務程序未能啟動。");
             }
             ownsService = true;
+            lock (serviceErrors) serviceErrors.Length = 0;
+            // Reading the normal output, even unused, keeps the pipe from filling up.
             serviceProcess.BeginOutputReadLine();
             serviceProcess.BeginErrorReadLine();
 
@@ -383,9 +455,9 @@ namespace StarDustArchive.Desktop
                 processJob = new ProcessJob();
                 processJob.AssignProcess(serviceProcess);
             }
-            catch (Exception exception)
+            catch
             {
-                AppendServiceOutput("程序保護未啟用：" + exception.GetType().Name);
+                // The job only ends the service if this window crashes.
                 if (processJob != null)
                 {
                     processJob.Dispose();
@@ -396,19 +468,21 @@ namespace StarDustArchive.Desktop
 
         private async Task WaitForServiceAsync(CancellationToken token)
         {
-            // The first v1.1.1 launch can repair a large legacy Genshin archive
+            // The first launch of a new version can repair a large older archive
             // and write a safety backup before the listener starts.
             DateTime deadline = DateTime.UtcNow.AddSeconds(60);
             while (DateTime.UtcNow < deadline)
             {
                 token.ThrowIfCancellationRequested();
-                if (serviceProcess != null && serviceProcess.HasExited)
+                Process process = serviceProcess;
+                if (process != null && process.HasExited)
                 {
-                    throw new InvalidOperationException(
-                        "本機服務啟動後立即停止。請按「開啟診斷資料夾」查看原因。");
+                    // Wait for its last words: they say why it stopped.
+                    await Task.Run(delegate() { process.WaitForExit(); });
+                    throw new InvalidOperationException("本機服務無法啟動。");
                 }
-                if (await IsCompatibleServiceAsync()) return;
-                await Task.Delay(220, token);
+                if (IsServicePortListening() && IsCompatibleService(await ReadServiceStatusAsync())) return;
+                await Task.Delay(40, token);
             }
             throw new TimeoutException("本機服務啟動逾時。請確認防火牆或安全軟體沒有封鎖 127.0.0.1。");
         }
@@ -530,11 +604,8 @@ namespace StarDustArchive.Desktop
                 }));
                 return;
             }
-            if (e.ProcessFailedKind != CoreWebView2ProcessFailedKind.BrowserProcessExited)
-            {
-                AppendServiceOutput("WebView2 程序狀態：" + e.ProcessFailedKind);
-                return;
-            }
+            // WebView2 restarts its other processes on its own.
+            if (e.ProcessFailedKind != CoreWebView2ProcessFailedKind.BrowserProcessExited) return;
             BeginInvoke(new Action(delegate()
             {
                 ResetWebViewControl();
@@ -553,7 +624,7 @@ namespace StarDustArchive.Desktop
             if (!Uri.TryCreate(value, UriKind.Absolute, out uri)) return false;
             return string.Equals(uri.Scheme, Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase)
                 && string.Equals(uri.Host, "127.0.0.1", StringComparison.OrdinalIgnoreCase)
-                && uri.Port == 27183;
+                && uri.Port == ServicePort;
         }
 
         private static void OpenExternalUri(string value)
@@ -578,48 +649,61 @@ namespace StarDustArchive.Desktop
             }
         }
 
-        private void ServiceOutputReceived(object sender, DataReceivedEventArgs e)
+        private void ServiceErrorReceived(object sender, DataReceivedEventArgs e)
         {
-            if (!string.IsNullOrWhiteSpace(e.Data)) AppendServiceOutput(e.Data);
-        }
-
-        private void AppendServiceOutput(string line)
-        {
-            lock (serviceOutputLock)
+            if (string.IsNullOrWhiteSpace(e.Data)) return;
+            lock (serviceErrors)
             {
-                serviceOutput.AppendLine(line);
-                if (serviceOutput.Length > 6000)
-                {
-                    serviceOutput.Remove(0, serviceOutput.Length - 6000);
-                }
+                if (serviceErrors.Length < 4000) serviceErrors.Append(e.Data).Append('\n');
             }
         }
 
-        private string GetSafeServiceDetails()
+        private string GetServiceFailureDetails()
         {
-            lock (serviceOutputLock)
+            string[] lines;
+            lock (serviceErrors) lines = serviceErrors.ToString().Split('\n');
+
+            // The reason comes first. PowerShell breaks it at the console width and
+            // then adds the category and an id, which start with a plus sign.
+            StringBuilder reason = new StringBuilder();
+            foreach (string line in lines)
             {
-                string output = serviceOutput.ToString().Trim();
-                if (output.Length == 0) return "診斷記錄：" + logFolderPath;
-                string[] lines = output.Split(new string[] { "\r\n", "\n" }, StringSplitOptions.RemoveEmptyEntries);
-                string last = lines.Length == 0 ? output : lines[lines.Length - 1];
-                if (last.Length > 180) last = last.Substring(0, 180) + "…";
-                return last + Environment.NewLine + "診斷記錄：" + logFolderPath;
+                if (line.TrimStart().StartsWith("+", StringComparison.Ordinal)) break;
+                reason.Append(DecodeServiceText(line));
+            }
+            if (reason.Length == 0) return "診斷記錄：" + logFolderPath;
+            return reason.Length > 130 ? reason.ToString(0, 130) + "…" : reason.ToString();
+        }
+
+        private static string DecodeServiceText(string line)
+        {
+            // The service writes UTF-8. PowerShell's own messages, for example when a
+            // policy blocks scripts, use the code page of the console.
+            byte[] bytes = Encoding.GetEncoding(28591).GetBytes(line);
+            try
+            {
+                return new UTF8Encoding(false, true).GetString(bytes);
+            }
+            catch (DecoderFallbackException)
+            {
+                return Encoding.GetEncoding((int)GetOEMCP()).GetString(bytes);
             }
         }
 
         private void ServiceProcessExited(object sender, EventArgs e)
         {
-            if (shutdownInProgress || shutdownComplete || IsDisposed) return;
+            // Before the service is attached, the start itself reports the failure.
+            if (!serviceAttached || shutdownInProgress || shutdownComplete || IsDisposed) return;
             try
             {
                 BeginInvoke(new Action(delegate()
                 {
-                    if (shutdownInProgress || shutdownComplete) return;
+                    if (!serviceAttached || shutdownInProgress || shutdownComplete) return;
+                    serviceAttached = false;
                     ShowFailure(
                         "本機服務已停止",
                         "介面與資料仍在電腦上，但本機服務意外結束。",
-                        GetSafeServiceDetails(),
+                        GetServiceFailureDetails(),
                         "重試");
                 }));
             }
@@ -640,6 +724,8 @@ namespace StarDustArchive.Desktop
             primaryButton.Enabled = false;
             await StopServiceAsync();
             primaryButton.Enabled = true;
+            // The window may have been closed in the meantime.
+            if (shutdownInProgress) return;
             await StartApplicationAsync();
         }
 
@@ -700,22 +786,63 @@ namespace StarDustArchive.Desktop
             diagnosticsButton.Visible = false;
             SetStatus("正在關閉星塵檔案", "正在安全停止本機服務…", "");
 
-            await StopServiceAsync();
+            LeavePage();
+            try
+            {
+                await StopServiceAsync();
+            }
+            catch
+            {
+                // The window must close in any case; the job then ends the service.
+            }
             shutdownComplete = true;
             Close();
         }
 
-        private async Task StopServiceAsync()
+        private void LeavePage()
+        {
+            // The service handles one request at a time. Leaving the page drops the
+            // connection of a running sync, which the service treats as a cancel;
+            // otherwise it could not answer the shutdown request until it is done.
+            try
+            {
+                if (webView.CoreWebView2 != null) webView.CoreWebView2.Navigate("about:blank");
+            }
+            catch
+            {
+                // The service is asked to stop in any case.
+            }
+        }
+
+        private Task StopServiceAsync()
+        {
+            // A retry and closing the window can overlap. Both wait for one stop,
+            // because the process handle is gone after the first.
+            if (serviceStop == null || serviceStop.IsCompleted) serviceStop = StopServiceOnceAsync();
+            return serviceStop;
+        }
+
+        private async Task StopServiceOnceAsync()
         {
             Process ownedProcess = ownsService ? serviceProcess : null;
-            if (serviceAttached)
+            // When the window closes during the start, wait until the service can
+            // be asked to stop. Killing it could cut off its first backup.
+            DateTime startLimit = DateTime.UtcNow.AddSeconds(5);
+            while (!serviceAttached && ownedProcess != null && !ownedProcess.HasExited && DateTime.UtcNow < startLimit)
             {
+                serviceAttached = IsServicePortListening();
+                if (!serviceAttached) await Task.Delay(40);
+            }
+            // Asking a service that is already gone would take two seconds.
+            if (serviceAttached && IsServicePortListening())
+            {
+                using (CancellationTokenSource limit = new CancellationTokenSource(8000))
                 using (HttpRequestMessage request = new HttpRequestMessage(HttpMethod.Post, ShutdownUrl))
                 {
                     request.Headers.TryAddWithoutValidation("Origin", ServiceOrigin);
                     try
                     {
-                        using (HttpResponseMessage response = await httpClient.SendAsync(request))
+                        using (HttpResponseMessage response = await httpClient.SendAsync(request, limit.Token))
                         {
                             // Receiving the response is enough; the listener exits on its next loop check.
                         }
@@ -765,8 +892,7 @@ namespace StarDustArchive.Desktop
         {
             if (serviceProcess != null)
             {
-                serviceProcess.OutputDataReceived -= ServiceOutputReceived;
-                serviceProcess.ErrorDataReceived -= ServiceOutputReceived;
+                serviceProcess.ErrorDataReceived -= ServiceErrorReceived;
                 serviceProcess.Exited -= ServiceProcessExited;
                 serviceProcess.Dispose();
                 serviceProcess = null;
@@ -794,6 +920,9 @@ namespace StarDustArchive.Desktop
         {
             return "\"" + value.Replace("\"", "\\\"") + "\"";
         }
+
+        [DllImport("kernel32.dll")]
+        private static extern uint GetOEMCP();
 
         [DllImport("user32.dll")]
         private static extern bool SetForegroundWindow(IntPtr windowHandle);

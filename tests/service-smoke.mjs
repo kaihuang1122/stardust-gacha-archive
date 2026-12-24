@@ -1,8 +1,50 @@
+// Runs the real service from a temporary copy with its own empty data folder.
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { spawn } from "node:child_process";
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { request } from "node:http";
+import { connect } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 
-const baseUrl = process.env.STARDUST_SMOKE_URL ?? "http://127.0.0.1:27183";
+const baseUrl = "http://127.0.0.1:27183";
 const originHeaders = { origin: baseUrl };
+const projectRoot = fileURLToPath(new URL("..", import.meta.url));
+const { version } = JSON.parse(await readFile(join(projectRoot, "package.json"), "utf8"));
+
+async function answers() {
+  return fetch(`${baseUrl}/api/status`).then((response) => response.ok, () => false);
+}
+
+async function startService(root) {
+  assert.equal(await answers(), false, "port 27183 is in use; close StarDust Archive before testing");
+  await mkdir(join(root, "local"));
+  await cp(join(projectRoot, "local", "StarDustArchive.ps1"), join(root, "local", "StarDustArchive.ps1"));
+  await cp(join(projectRoot, "local", "metadata"), join(root, "local", "metadata"), { recursive: true });
+  await cp(join(projectRoot, "release", "app"), join(root, "release", "app"), { recursive: true });
+  const child = spawn("powershell.exe", [
+    "-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+    "-File", join(root, "local", "StarDustArchive.ps1"), "-NoBrowser",
+  ], { windowsHide: true, stdio: "ignore" });
+  for (let attempt = 0; attempt < 150 && child.exitCode === null; attempt += 1) {
+    if (await answers()) return child;
+    await delay(100);
+  }
+  child.kill();
+  throw new Error("the service did not start");
+}
+
+/** fetch() resolves "..", so odd paths need a raw request. */
+function rawStatus(path, headers = {}) {
+  return new Promise((resolve, reject) => {
+    request({ host: "127.0.0.1", port: 27183, path, headers }, (response) => {
+      response.resume();
+      resolve(response.statusCode);
+    }).on("error", reject).end();
+  });
+}
 
 async function expectJson(path, init = {}) {
   const response = await fetch(`${baseUrl}${path}`, init);
@@ -16,12 +58,17 @@ async function expectJson(path, init = {}) {
   return { response, json, text };
 }
 
+const sandbox = await mkdtemp(join(tmpdir(), "stardust-smoke-"));
+const root = join(sandbox, "v2", "app");
+let service;
 try {
+  await mkdir(root, { recursive: true });
+  service = await startService(root);
   const status = await expectJson("/api/status");
   assert.equal(status.response.status, 200);
   assert.equal(status.json.ok, true);
   assert.equal(status.json.service, "StarDustArchive");
-  assert.equal(status.json.serviceVersion, "1.1.1");
+  assert.equal(status.json.serviceVersion, version);
   assert.equal(status.json.bind, new URL(baseUrl).host);
   assert.equal(status.json.staticReady, true);
   assert.equal(status.json.diagnostics.enabled, true);
@@ -37,6 +84,8 @@ try {
   assert.equal(page.status, 200);
   assert.match(html, /星塵檔案｜本機抽卡檔案館/);
   assert.match(html, /assets\/index-[\w-]+\.js/);
+  const policy = page.headers.get("content-security-policy") ?? "";
+  for (const rule of ["default-src 'none'", "script-src 'self'", "frame-ancestors 'none'"]) assert.ok(policy.includes(rule), rule);
 
   const initial = await expectJson("/api/archive");
   assert.equal(initial.response.status, 200);
@@ -155,6 +204,77 @@ try {
   assert.equal(rejected.response.status, 400);
   assert.doesNotMatch(rejected.text, new RegExp(secret));
 
+  // The page asks for progress lines. A failure is then the last line, not a status.
+  const streamed = await fetch(`${baseUrl}/api/sync`, {
+    method: "POST",
+    headers: { ...originHeaders, "content-type": "application/json", accept: "application/x-ndjson" },
+    body: JSON.stringify({ game: "nap", url: `https://evil.example/?authkey=${secret}` }),
+  });
+  const streamText = await streamed.text();
+  const streamLines = streamText.trim().split("\n").map((line) => JSON.parse(line));
+  assert.equal(streamed.status, 200);
+  assert.match(streamed.headers.get("content-type") ?? "", /application\/x-ndjson/);
+  assert.equal(streamLines.at(-1).type, "error");
+  assert.equal(streamLines.at(-1).ok, false);
+  assert.doesNotMatch(streamText, new RegExp(secret));
+
+  // Another website must not be able to start work or read records.
+  for (const [path, method] of [
+    ["/api/sync", "POST"],
+    ["/api/import", "POST"],
+    ["/api/import/previous", "POST"],
+    ["/api/metadata/update", "POST"],
+    ["/api/shutdown", "POST"],
+    ["/api/archive", "GET"],
+  ]) {
+    const foreign = await fetch(`${baseUrl}${path}`, {
+      method,
+      headers: { origin: "https://evil.example", "content-type": "application/json" },
+      body: method === "POST" ? "{}" : undefined,
+    });
+    assert.equal(foreign.status, 403, `${path} accepted a foreign origin`);
+    await foreign.arrayBuffer();
+  }
+  // A web page can point its own host name at 127.0.0.1 and then counts as
+  // same-origin, so the name itself has to be checked.
+  for (const host of ["evil.example:27183", "127.0.0.1.evil.example:27183", "127.0.0.1:80"]) {
+    assert.notEqual(await rawStatus("/api/archive", { host }), 200, `${host} was accepted`);
+  }
+  for (const path of ["/../../local/data/archive.json", "/..%2f..%2flocal%2fdata%2farchive.json", "/%5c..%5c..%5clocal%5cdata%5carchive.json"]) {
+    assert.notEqual(await rawStatus(path), 200, `${path} left the web folder`);
+  }
+
+  // Browsers keep spare connections open. They must not hold up a request.
+  const idle = await Promise.all([1, 2, 3].map(() => new Promise((resolve, reject) => {
+    const socket = connect(27183, "127.0.0.1", () => resolve(socket)).on("error", reject);
+  })));
+  const started = performance.now();
+  await expectJson("/api/status");
+  assert.ok(performance.now() - started < 1500, "silent connections blocked the service");
+  idle.forEach((socket) => socket.destroy());
+
+  // One item the index does not know must not block a whole backup.
+  const unknownItem = await expectJson("/api/import", {
+    method: "POST",
+    headers: { ...originHeaders, "content-type": "application/json" },
+    body: await readFile(new URL("./fixtures/uigf-v4.2-empty-hk4e-item-id.json", import.meta.url), "utf8"),
+  });
+  assert.equal(unknownItem.response.status, 200);
+  assert.equal(unknownItem.json.unresolved, 1);
+  const exportWithUnknown = await expectJson("/api/export/uigf");
+  assert.equal(exportWithUnknown.response.status, 200);
+
+  // A new version starts empty; the older one sits in the folder next to it.
+  const older = JSON.parse(await readFile(new URL("./fixtures/uigf-v4.2-multi-account.json", import.meta.url), "utf8"));
+  for (const account of older.hk4e) account.uid = String(Number(account.uid) + 5000);
+  const olderCount = older.hk4e.reduce((count, account) => count + account.list.length, 0);
+  await mkdir(join(sandbox, "v1", "app", "local", "data"), { recursive: true });
+  await writeFile(join(sandbox, "v1", "app", "local", "data", "archive.json"), JSON.stringify(older));
+  const previous = await expectJson("/api/import/previous", { method: "POST", headers: originHeaders });
+  assert.equal(previous.response.status, 200);
+  assert.equal(previous.json.added, olderCount);
+  assert.equal(previous.json.folders, 1);
+
   const clientDiagnostic = await expectJson("/api/diagnostics/client-error", {
     method: "POST",
     headers: { ...originHeaders, "content-type": "application/json" },
@@ -177,11 +297,12 @@ try {
   assert.doesNotMatch(diagnostics, new RegExp(secret));
   for (const line of diagnostics.split(/\r?\n/).filter(Boolean)) JSON.parse(line);
 
-  console.log("service smoke: status, multi-account import, diagnostics, static UI, dedupe, exports, and URL rejection passed");
+  console.log("service smoke: status, import, exports, dedupe, diagnostics, static UI, progress stream, foreign origins, foreign host names, path traversal, idle connections, unknown items, and older versions passed");
 } finally {
-  try {
-    await fetch(`${baseUrl}/api/shutdown`, { method: "POST", headers: originHeaders });
-  } catch {
-    // The loopback connection can close while the service exits.
+  if (service) {
+    await fetch(`${baseUrl}/api/shutdown`, { method: "POST", headers: originHeaders }).catch(() => undefined);
+    for (let attempt = 0; attempt < 30 && service.exitCode === null; attempt += 1) await delay(100);
+    if (service.exitCode === null) service.kill();
   }
+  await rm(sandbox, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }

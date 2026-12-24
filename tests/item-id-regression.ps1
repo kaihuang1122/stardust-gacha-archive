@@ -3,61 +3,11 @@
 [CmdletBinding()]
 param()
 
-$ErrorActionPreference = "Stop"
-$sourcePath = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\local\StarDustArchive.ps1"))
-$tokens = $null
-$parseErrors = $null
-$ast = [Management.Automation.Language.Parser]::ParseFile($sourcePath, [ref]$tokens, [ref]$parseErrors)
-if ($parseErrors.Count -gt 0) { throw "StarDustArchive.ps1 has PowerShell parse errors." }
+# Genshin's API leaves item_id empty, so ids come from an offline name index.
 
-$requiredFunctions = @(
-    "Throw-PublicError",
-    "Get-PublicErrorInfo",
-    "Get-ObjectValue",
-    "ConvertTo-GenshinNameKey",
-    "Get-GenshinItemMap",
-    "ConvertTo-StandardRecord",
-    "Get-GenshinItemId",
-    "Set-RecordItemId",
-    "Repair-GenshinItemIds",
-    "Assert-ArchiveExportable",
-    "Convert-ApiItemToRecord"
-)
-$definitions = @($ast.FindAll({
-    param($node)
-    return $node -is [Management.Automation.Language.FunctionDefinitionAst]
-}, $true))
-foreach ($functionName in $requiredFunctions) {
-    $definition = $definitions | Where-Object { $_.Name -eq $functionName } | Select-Object -First 1
-    if ($null -eq $definition) { throw "Missing function under test: $functionName" }
-    Invoke-Expression $definition.Extent.Text
-}
-
-function Assert-True {
-    param([bool]$Condition, [string]$Message)
-    if (-not $Condition) { throw $Message }
-}
-
-function Assert-PublicError {
-    param(
-        [Parameter(Mandatory = $true)][scriptblock]$Action,
-        [Parameter(Mandatory = $true)][string]$Code,
-        [int]$Status = 0,
-        [Parameter(Mandatory = $true)][string]$Message
-    )
-
-    $actual = $null
-    try {
-        & $Action
-    } catch {
-        $actual = Get-PublicErrorInfo -ErrorRecord $_
-    }
-    if ($null -eq $actual) { throw $Message }
-    Assert-True ($actual.Code -eq $Code) "$Message (expected code $Code, got $($actual.Code))"
-    if ($Status -gt 0) {
-        Assert-True ($actual.Status -eq $Status) "$Message (expected status $Status, got $($actual.Status))"
-    }
-}
+. (Join-Path $PSScriptRoot "service-fixture.ps1")
+$fixtureRoot = New-ServiceFixture -Name "item-id"
+. (Join-Path $fixtureRoot "local\StarDustArchive.ps1")
 
 function Get-GameRecordCount {
     param($Archive, [string]$Game)
@@ -66,93 +16,163 @@ function Get-GameRecordCount {
     return $count
 }
 
-$officialFixturePath = Join-Path $PSScriptRoot "fixtures\hk4e-official-response-missing-item-id.json"
-$legacyFixturePath = Join-Path $PSScriptRoot "fixtures\uigf-v4.2-empty-hk4e-item-id.json"
-$script:GenshinItemMapPath = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\local\metadata\genshin-item-map.json"))
-$script:GenshinItemMap = $null
-$official = Get-Content -LiteralPath $officialFixturePath -Raw -Encoding UTF8 | ConvertFrom-Json
-$legacy = Get-Content -LiteralPath $legacyFixturePath -Raw -Encoding UTF8 | ConvertFrom-Json
-
-$expectedIds = @("10000089", "15304")
-$knownCharacterName = [string]$official.data.list[0].name
-$knownWeaponName = [string]$official.data.list[1].name
-$unknownName = [string]$legacy.hk4e[0].list[2].name
-
-# Pin the current v7.0 character that exposed the stale-metadata failure. The
-# English alias keeps this PowerShell 5.1 test source ASCII-safe.
-Assert-True ((Get-GenshinItemId -Name "Alyosha") -eq "10000148") "The pinned Alyosha item ID is missing or incorrect."
-
-# Genshin's official response can omit item_id. Known public names must resolve
-# deterministically without a network request, and the API conversion path must
-# persist the resolved value.
-for ($itemIndex = 0; $itemIndex -lt @($official.data.list).Count; $itemIndex++) {
-    $item = $official.data.list[$itemIndex]
-    Assert-True ($null -eq $item.PSObject.Properties["item_id"]) "The official-response fixture unexpectedly contains item_id."
-    $expected = [string]$expectedIds[$itemIndex]
-    Assert-True (-not [string]::IsNullOrWhiteSpace($expected)) "The fixture contains a name without an expected item ID."
-    Assert-True ((Get-GenshinItemId -Name ([string]$item.name)) -eq $expected) "The Genshin item resolver returned the wrong item ID for a known name."
-
-    $record = Convert-ApiItemToRecord -Item $item -Game "hk4e" -PoolType "301"
-    Assert-True ([string]$record.item_id -eq $expected) "API conversion did not fill a missing Genshin item_id."
-    Assert-True ([string]$record.id -eq [string]$item.id) "API conversion changed the record ID."
-    Assert-True ([string]$record.name -eq [string]$item.name) "API conversion changed the item name."
+function Set-DictionaryResponse {
+    # Stands in for the HTTP client, so no test needs the network.
+    param([string]$Text, [int]$Status = 200)
+    [void][Reflection.Assembly]::LoadWithPartialName("System.Net.Http")
+    $script:DictionaryText = $Text
+    $script:DictionaryStatus = $Status
+}
+function New-PrivateHttpClient {
+    $client = New-Object psobject
+    $client | Add-Member -MemberType ScriptMethod -Name GetAsync -Value {
+        param($Url)
+        $script:RequestedUrl = [string]$Url
+        $message = New-Object Net.Http.HttpResponseMessage -ArgumentList ([Net.HttpStatusCode]$script:DictionaryStatus)
+        $message.Content = New-Object Net.Http.StringContent -ArgumentList $script:DictionaryText
+        return [Threading.Tasks.Task]::FromResult([Net.Http.HttpResponseMessage]$message)
+    }
+    $client | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }
+    return $client
 }
 
-$itemWithId = $official.data.list[0] | Select-Object *
-$itemWithId | Add-Member -NotePropertyName item_id -NotePropertyValue "99999999"
-$recordWithId = Convert-ApiItemToRecord -Item $itemWithId -Game "hk4e" -PoolType "301"
-Assert-True ([string]$recordWithId.item_id -eq "99999999") "An item_id already supplied by the official API was overwritten."
+try {
+    $official = Get-Content -LiteralPath (Join-Path $PSScriptRoot "fixtures\hk4e-official-response-missing-item-id.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+    $legacy = Get-Content -LiteralPath (Join-Path $PSScriptRoot "fixtures\uigf-v4.2-empty-hk4e-item-id.json") -Raw -Encoding UTF8 | ConvertFrom-Json
+    $expectedIds = @("10000089", "15304")
+    $knownCharacterName = [string]$official.data.list[0].name
+    $knownWeaponName = [string]$official.data.list[1].name
+    $unknownName = [string]$legacy.hk4e[0].list[2].name
 
-$unknownItem = $official.data.list[0] | Select-Object * -ExcludeProperty item_id
-$unknownItem.name = $unknownName
-Assert-PublicError -Code "unresolved_item_id" -Message "The item resolver accepted an unknown Genshin name." -Action {
-    [void](Get-GenshinItemId -Name $unknownName)
+    # Characters whose absence broke a release: v1.1.0 lacked Alyosha, v1.1.1
+    # lacked the other two. English aliases keep this file ASCII-safe.
+    $pinned = [ordered]@{ "Alyosha" = "10000148"; "Vodyanitsa" = "10000140"; "Anastasya" = "10000149" }
+    foreach ($name in $pinned.Keys) {
+        Assert-Equal (Get-GenshinItemId -Name $name) $pinned[$name] "The bundled index is out of date for $name."
+    }
+
+    # --- Official responses ---------------------------------------------------
+    for ($itemIndex = 0; $itemIndex -lt @($official.data.list).Count; $itemIndex++) {
+        $item = $official.data.list[$itemIndex]
+        Assert-True ($null -eq $item.PSObject.Properties["item_id"]) "The official-response fixture unexpectedly contains item_id."
+        $record = Convert-ApiItemToRecord -Item $item -Game "hk4e" -PoolType "301"
+        Assert-Equal $record.item_id $expectedIds[$itemIndex] "A missing Genshin item_id was not filled in."
+        Assert-Equal $record.id $item.id "Conversion changed the record id."
+        Assert-Equal $record.name $item.name "Conversion changed the item name."
+    }
+    $itemWithId = $official.data.list[0] | Select-Object *
+    $itemWithId | Add-Member -NotePropertyName item_id -NotePropertyValue "99999999"
+    Assert-Equal (Convert-ApiItemToRecord -Item $itemWithId -Game "hk4e" -PoolType "301").item_id "99999999" "An item_id from the official API was overwritten."
+
+    # An item newer than the index is kept with its name and without an id.
+    [void](Assert-PublicError -Code "unresolved_item_id" -Message "The resolver accepted an unknown name." -Action { Get-GenshinItemId -Name $unknownName })
+    $unknownItem = $official.data.list[0] | Select-Object *
+    $unknownItem.name = $unknownName
+    $unknownRecord = Convert-ApiItemToRecord -Item $unknownItem -Game "hk4e" -PoolType "301"
+    Assert-Equal $unknownRecord.name $unknownName "An unknown item lost its name."
+    Assert-Equal $unknownRecord.item_id "" "An id was invented for an unknown item."
+
+    # Only a Lightrace Wish keeps op_gacha_type; it is noise everywhere else.
+    $item = $official.data.list[0] | Select-Object *
+    $item.gacha_type = "500"
+    $item | Add-Member -NotePropertyName op_gacha_type -NotePropertyValue "5001"
+    Assert-Equal (Convert-ApiItemToRecord -Item $item -Game "hk4e" -PoolType "500").op_gacha_type "5001" "A Lightrace Wish cannot be told from a Chronicled Wish."
+    $item.gacha_type = "400"
+    $item.op_gacha_type = "301"
+    $characterRecord = Convert-ApiItemToRecord -Item $item -Game "hk4e" -PoolType "301"
+    Assert-Equal "$($characterRecord.gacha_type)/$($characterRecord.uigf_gacha_type)" "400/301" "The second character banner was stored wrongly."
+    Assert-True ($null -eq $characterRecord.PSObject.Properties["op_gacha_type"]) "op_gacha_type was stored for an ordinary banner."
+
+    # --- Records that hold nothing but ids --------------------------------------
+    # UIGF allows this. Up to v1.1.1 such a file turned stored five-star pulls
+    # into three-star "unknown items".
+    function New-Document {
+        param([string]$Game, [hashtable]$Fields)
+        $record = [ordered]@{ id = "1736000000000020001"; time = "2026-08-01 12:00:00"; gacha_type = "301"; uigf_gacha_type = "301"; gacha_id = "2001" }
+        foreach ($name in $Fields.Keys) { $record[$name] = $Fields[$name] }
+        $document = New-EmptyArchive
+        $document.$Game = @([pscustomobject]@{ uid = "100000001"; timezone = 8; lang = "zh-tw"; list = @([pscustomobject]$record) })
+        return (ConvertTo-NormalizedArchive -Document $document)
+    }
+    foreach ($case in @(@("hk4e", "10000089", "5"), @("hk4e", "15304", "3"), @("hkrpg", "1001", "4"), @("nap", "1011", "3"))) {
+        $record = (New-Document -Game $case[0] -Fields @{ item_id = $case[1] }).($case[0])[0].list[0]
+        Assert-Equal $record.rank_type $case[2] "The rarity of $($case[0]) $($case[1]) was not looked up."
+        Assert-True (($record.name -ne "") -and ($record.item_type -ne "")) "The name of $($case[0]) $($case[1]) was not looked up."
+    }
+    $placeholder = -join [char[]](0x672A, 0x77E5, 0x9805, 0x76EE) # "unknown item", as v1.1.1 stored it
+    $healed = (New-Document -Game "hk4e" -Fields @{ item_id = "10000089"; name = $placeholder; item_type = "x"; rank_type = "3" }).hk4e[0].list[0]
+    Assert-Equal "$($healed.name)/$($healed.rank_type)" "$knownCharacterName/5" "A record damaged by an older version was not healed."
+
+    $complete = New-Document -Game "hk4e" -Fields @{ item_id = "99999999"; name = "Someone new"; item_type = "Character"; rank_type = "5"; op_gacha_type = "5001" }
+    $before = $complete.hk4e[0].list[0] | ConvertTo-Json -Compress
+    $idsOnly = New-Document -Game "hk4e" -Fields @{ item_id = "99999999" }
+    Assert-Equal $idsOnly.hk4e[0].list[0].rank_type "" "A rarity was invented for an unknown item."
+    $export = (Get-ExportDocument -Archive $idsOnly).hk4e[0].list[0]
+    foreach ($name in @("name", "item_type", "rank_type")) {
+        Assert-True ($null -eq $export.PSObject.Properties[$name]) "The export contains an empty $name."
+    }
+    foreach ($order in @(@($complete, $idsOnly), @($idsOnly, $complete))) {
+        $kept = (Merge-UigfArchives -Base $order[0] -Incoming $order[1]).Archive.hk4e[0].list[0]
+        foreach ($name in @("item_id", "name", "item_type", "rank_type", "op_gacha_type")) {
+            Assert-Equal $kept.$name ($before | ConvertFrom-Json).$name "Merging a sparse file changed $name."
+        }
+        $idsOnly = New-Document -Game "hk4e" -Fields @{ item_id = "99999999" }
+    }
+
+    # --- Repairing a stored archive -------------------------------------------
+    $beforeCounts = @{}
+    foreach ($game in @("hk4e", "hkrpg", "nap")) { $beforeCounts[$game] = Get-GameRecordCount -Archive $legacy -Game $game }
+    $beforeStarRail = $legacy.hkrpg | ConvertTo-Json -Depth 16 -Compress
+    $beforeIds = @($legacy.hk4e | ForEach-Object { $_.list } | ForEach-Object { [string]$_.id } | Sort-Object) -join ","
+
+    $repair = Repair-GenshinItemIds -Archive $legacy
+    Assert-Equal $repair.Repaired 2 "The repair did not fix both known items."
+    Assert-Equal $repair.Unresolved 1 "The repair did not report the unknown item."
+    foreach ($game in @("hk4e", "hkrpg", "nap")) {
+        Assert-Equal (Get-GameRecordCount -Archive $repair.Archive -Game $game) $beforeCounts[$game] "Repair changed the number of $game records."
+    }
+    Assert-Equal ($repair.Archive.hkrpg | ConvertTo-Json -Depth 16 -Compress) $beforeStarRail "Repair changed another game's records."
+    $repairedItems = @($repair.Archive.hk4e | ForEach-Object { $_.list })
+    Assert-Equal (@($repairedItems | ForEach-Object { [string]$_.id } | Sort-Object) -join ",") $beforeIds "Repair removed or replaced a record."
+    Assert-Equal @($repairedItems | Where-Object name -eq $knownCharacterName)[0].item_id "10000089" "Repair did not resolve the known character."
+    Assert-Equal @($repairedItems | Where-Object name -eq $knownWeaponName)[0].item_id "15304" "Repair did not resolve the known weapon."
+    Assert-Equal @($repairedItems | Where-Object name -eq $unknownName)[0].item_id "" "Repair invented an id."
+    Assert-Equal (Repair-GenshinItemIds -Archive $repair.Archive).Repaired 0 "A second repair was not idempotent."
+
+    # --- Updating the index on request ----------------------------------------
+    Save-Archive -Archive (ConvertTo-NormalizedArchive -Document $repair.Archive)
+    $bundledCount = (Get-GenshinItemMap).Count
+
+    # A broken download never replaces a working index.
+    foreach ($case in @(@("not json", 200), @('{"cht":{"A":10000001}}', 200), @("{}", 503))) {
+        Set-DictionaryResponse -Text $case[0] -Status $case[1]
+        [void](Assert-PublicError -Code "item_metadata_update_failed" -Message "A bad index was accepted: $($case[0])" -Action { Update-GenshinItemMap })
+        Assert-True (-not (Test-Path -LiteralPath $script:GenshinItemMapUpdatePath)) "A bad index was saved."
+        Assert-Equal (Get-GenshinItemMap).Count $bundledCount "A bad index changed the working one."
+    }
+
+    $names = [ordered]@{ $unknownName = 10000777; "Alyosha" = 10009999; "Traveler" = 5; "Ambiguous" = 10000501 }
+    for ($number = 0; $number -lt 320; $number++) { $names["Test item $number"] = 10001000 + $number }
+    $dictionary = [ordered]@{ en = $names; ko = [ordered]@{ "Ambiguous" = 10000502; "Second language" = 10000777 } }
+    Set-DictionaryResponse -Text ($dictionary | ConvertTo-Json -Depth 4)
+    $update = Update-GenshinItemMap
+    Assert-Equal $script:RequestedUrl "https://api.uigf.org/dict/genshin/all.json" "The index is not read from the fixed address."
+    Assert-Equal $update.unresolved 0 "The stored record did not get its id after the update."
+    Assert-Equal @((Read-Archive).hk4e | ForEach-Object { $_.list } | Where-Object name -eq $unknownName)[0].item_id "10000777" "The repaired id was not stored."
+    Assert-Equal (Get-GenshinItemId -Name "Second language") "10000777" "Other languages were not read."
+    Assert-Equal (Get-GenshinItemId -Name "Alyosha") "10000148" "The download overruled the reviewed index."
+    foreach ($name in @("Ambiguous", "Traveler")) {
+        [void](Assert-PublicError -Code "unresolved_item_id" -Message "An unusable entry was accepted: $name" -Action { Get-GenshinItemId -Name $name })
+    }
+
+    # The update survives a restart, and a damaged one is ignored.
+    $script:GenshinItemMap = $null
+    Assert-Equal (Get-GenshinItemId -Name $unknownName) "10000777" "The updated index was not loaded again."
+    [IO.File]::WriteAllText($script:GenshinItemMapUpdatePath, "{")
+    $script:GenshinItemMap = $null
+    Assert-Equal (Get-GenshinItemMap).Count $bundledCount "A damaged update broke the bundled index."
+} finally {
+    Remove-ServiceFixture -Path $fixtureRoot
 }
-Assert-PublicError -Code "unresolved_item_id" -Message "An unknown Genshin name did not fail with unresolved_item_id." -Action {
-    [void](Convert-ApiItemToRecord -Item $unknownItem -Game "hk4e" -PoolType "301")
-}
 
-# Repair an old local archive in memory. Known names are migrated, unknown names
-# remain intact and incomplete, and records belonging to other games are never
-# discarded or rewritten.
-$beforeCounts = @{
-    hk4e = Get-GameRecordCount -Archive $legacy -Game "hk4e"
-    hkrpg = Get-GameRecordCount -Archive $legacy -Game "hkrpg"
-    nap = Get-GameRecordCount -Archive $legacy -Game "nap"
-}
-$beforeStarRail = $legacy.hkrpg | ConvertTo-Json -Depth 16 -Compress
-$beforeGenshinIds = @($legacy.hk4e | ForEach-Object { $_.list } | ForEach-Object { [string]$_.id } | Sort-Object)
-
-$repair = Repair-GenshinItemIds -Archive $legacy
-Assert-True ($null -ne $repair.Archive) "Repair-GenshinItemIds did not return the repaired archive."
-Assert-True ([int]$repair.Repaired -eq 2) "The repair did not report exactly two known Genshin items."
-Assert-True ([int]$repair.Unresolved -eq 1) "The repair did not report exactly one unknown Genshin item."
-
-$repaired = $repair.Archive
-foreach ($game in @("hk4e", "hkrpg", "nap")) {
-    Assert-True ((Get-GameRecordCount -Archive $repaired -Game $game) -eq $beforeCounts[$game]) "Repair changed the $game record count."
-}
-Assert-True (($repaired.hkrpg | ConvertTo-Json -Depth 16 -Compress) -eq $beforeStarRail) "Repair changed another game's account or records."
-$afterGenshinIds = @($repaired.hk4e | ForEach-Object { $_.list } | ForEach-Object { [string]$_.id } | Sort-Object)
-Assert-True ((Compare-Object $beforeGenshinIds $afterGenshinIds).Count -eq 0) "Repair removed or replaced a Genshin record ID."
-
-$repairedItems = @($repaired.hk4e | ForEach-Object { $_.list })
-Assert-True ([string]($repairedItems | Where-Object name -eq $knownCharacterName | Select-Object -First 1).item_id -eq "10000089") "Repair did not resolve the known character."
-Assert-True ([string]($repairedItems | Where-Object name -eq $knownWeaponName | Select-Object -First 1).item_id -eq "15304") "Repair did not resolve the known weapon."
-$unresolved = $repairedItems | Where-Object name -eq $unknownName | Select-Object -First 1
-Assert-True ($null -ne $unresolved) "Repair discarded the unknown Genshin record."
-Assert-True ([string]::IsNullOrWhiteSpace([string]$unresolved.item_id)) "Repair invented an item_id for an unknown Genshin record."
-
-$secondRepair = Repair-GenshinItemIds -Archive $repaired
-Assert-True ([int]$secondRepair.Repaired -eq 0) "A second repair was not idempotent."
-Assert-True ([int]$secondRepair.Unresolved -eq 1) "A second repair lost the unresolved-item report."
-
-Assert-PublicError -Code "incomplete_item_metadata" -Status 409 -Message "UIGF export accepted an archive with an unresolved item_id." -Action {
-    Assert-ArchiveExportable -Archive $repaired
-}
-
-$complete = $repaired | ConvertTo-Json -Depth 32 | ConvertFrom-Json
-$complete.hk4e[0].list = @($complete.hk4e[0].list | Where-Object { $_.name -ne $unknownName })
-Assert-ArchiveExportable -Archive $complete
-
-Write-Output "item ID regression: missing official IDs, safe legacy repair, unknown-name preservation, isolation, and strict export passed"
+Write-Output "item ID regression: current characters, official responses, unknown items, Lightrace marks, archive repair, and index updates passed"

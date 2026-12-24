@@ -3,52 +3,11 @@
 [CmdletBinding()]
 param()
 
-$ErrorActionPreference = "Stop"
-$sourcePath = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\local\StarDustArchive.ps1"))
-$tokens = $null
-$parseErrors = $null
-$ast = [Management.Automation.Language.Parser]::ParseFile($sourcePath, [ref]$tokens, [ref]$parseErrors)
-if ($parseErrors.Count -gt 0) { throw "StarDustArchive.ps1 has PowerShell parse errors." }
+. (Join-Path $PSScriptRoot "service-fixture.ps1")
+$fixtureRoot = New-ServiceFixture -Name "diagnostics"
+. (Join-Path $fixtureRoot "local\StarDustArchive.ps1")
 
-$requiredFunctions = @(
-    "ConvertTo-SafeLogText",
-    "ConvertTo-SafeLogDetails",
-    "Test-SafeLogPath",
-    "Rotate-RunLogIfNeeded",
-    "Write-RunLog",
-    "Get-DiagnosticLogBytes"
-)
-$definitions = @($ast.FindAll({
-    param($node)
-    return $node -is [Management.Automation.Language.FunctionDefinitionAst]
-}, $true))
-foreach ($functionName in $requiredFunctions) {
-    $definition = $definitions | Where-Object { $_.Name -eq $functionName } | Select-Object -First 1
-    if ($null -eq $definition) { throw "Missing function under test: $functionName" }
-    Invoke-Expression $definition.Extent.Text
-}
-
-function Assert-True {
-    param([bool]$Condition, [string]$Message)
-    if (-not $Condition) { throw $Message }
-}
-
-$fixtureRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\work\diagnostics-regression-$([Guid]::NewGuid().ToString('N'))"))
-$allowedWorkRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\work"))
-if (-not $fixtureRoot.StartsWith($allowedWorkRoot, [StringComparison]::OrdinalIgnoreCase)) {
-    throw "Unexpected fixture path."
-}
-
-$script:ProjectRoot = $fixtureRoot
-$script:LogRoot = Join-Path $fixtureRoot "logs"
-$script:LogPath = Join-Path $script:LogRoot "service.jsonl"
 $script:MaxLogBytes = 1024
-$script:MaxLogFiles = 5
-$script:LogHealthy = $true
-$script:LogWarningShown = $false
-$script:LastLogEventAt = $null
-$script:SessionId = "test-session"
-$script:Utf8NoBom = New-Object System.Text.UTF8Encoding -ArgumentList $false
 $secret = "FAKE_SECRET_MUST_NOT_APPEAR"
 
 try {
@@ -93,9 +52,7 @@ try {
     $download = [Text.Encoding]::UTF8.GetString((Get-DiagnosticLogBytes))
     Assert-True (-not $download.Contains($secret)) "The diagnostic download contains the fake secret."
 } finally {
-    if (Test-Path -LiteralPath $fixtureRoot) {
-        Remove-Item -LiteralPath $fixtureRoot -Recurse -Force
-    }
+    Remove-ServiceFixture -Path $fixtureRoot
 }
 
 Write-Output "diagnostics regression: redaction, blocked fields, JSONL rotation, and safe download passed"
