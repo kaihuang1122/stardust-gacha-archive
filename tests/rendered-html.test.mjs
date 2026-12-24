@@ -105,6 +105,7 @@ test("shows complete UIDs unless the player hides them, everywhere at once", asy
   assert.equal(component.match(/maskUid/g).length, 2);
   assert.match(component, /const showUid = uidHidden \? maskUid : \(uid: string\) => uid;/);
   assert.doesNotMatch(component, /UID \$?\{[a-zA-Z]+\.uid\}|uid=\{[a-zA-Z]+\.uid\}|<code>\{record\.uid\}/);
+  assert.match(component, /<PullHistory [^>]*showUid=\{showUid\}/);
   // Read before any record appears, or a hidden UID would flash up at the start.
   const settingRead = component.indexOf("setUidHidden(loadUidHidden())");
   assert.ok(settingRead > 0 && settingRead < component.indexOf("setArchive(localArchive)"));

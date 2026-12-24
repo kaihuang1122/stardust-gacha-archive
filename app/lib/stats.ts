@@ -19,6 +19,12 @@ export interface PoolSummary {
   total: number;
   highCount: number;
   latestHigh?: PullRecord;
+  lastPullAt: string;
+}
+
+/** Every pool of every account counts its pity on its own. Same as PoolSummary.key. */
+export function getPoolId(record: PullRecord): string {
+  return `${record.game}:${record.uid}:${getPoolKey(record)}`;
 }
 
 function compareRecord(a: PullRecord, b: PullRecord): number {
@@ -28,7 +34,7 @@ function compareRecord(a: PullRecord, b: PullRecord): number {
 export function getPityEvents(records: PullRecord[]): PityEvent[] {
   const groups = new Map<string, PullRecord[]>();
   for (const record of records) {
-    const key = `${record.game}:${record.uid}:${getPoolKey(record)}`;
+    const key = getPoolId(record);
     const group = groups.get(key) ?? [];
     group.push(record);
     groups.set(key, group);
@@ -59,8 +65,7 @@ export function getPityEvents(records: PullRecord[]): PityEvent[] {
 export function getPoolSummaries(records: PullRecord[]): PoolSummary[] {
   const groups = new Map<string, PullRecord[]>();
   for (const record of records) {
-    const type = getPoolKey(record);
-    const key = `${record.game}:${record.uid}:${type}`;
+    const key = getPoolId(record);
     const group = groups.get(key) ?? [];
     group.push(record);
     groups.set(key, group);
@@ -91,6 +96,7 @@ export function getPoolSummaries(records: PullRecord[]): PoolSummary[] {
         total: sorted.length,
         highCount: sorted.filter(isHighRarity).length,
         latestHigh,
+        lastPullAt: sorted[sorted.length - 1].time,
       };
     })
     .sort((a, b) => b.total - a.total);

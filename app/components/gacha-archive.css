@@ -528,9 +528,13 @@ button {
 }
 
 .account-picker select {
+  flex: 1;
+}
+
+.account-picker select,
+.history-account {
   min-width: 0;
   height: 36px;
-  flex: 1;
   padding: 0 30px 0 10px;
   border: 1px solid var(--line-dark);
   border-radius: 7px;
@@ -541,7 +545,8 @@ button {
   cursor: pointer;
 }
 
-.account-picker select:focus-visible {
+.account-picker select:focus-visible,
+.history-account:focus-visible {
   border-color: var(--green);
   box-shadow: 0 0 0 2px rgba(31, 105, 77, 0.15);
 }
@@ -840,9 +845,95 @@ button {
 .empty-bars i:nth-child(4) { height: 57%; }
 .empty-bars i:nth-child(5) { height: 36%; }
 
+.history-panel,
 .pity-panel,
 .records-panel {
   margin-top: 12px;
+}
+
+.history-tabs {
+  min-height: 46px;
+  padding: 0 4px;
+  border-bottom: 1px solid var(--line);
+}
+
+.history-list {
+  margin: 0;
+  padding: 12px 22px 14px;
+  list-style: none;
+}
+
+.history-row {
+  min-height: 32px;
+  display: grid;
+  grid-template-columns: 9em minmax(0, 1fr) 6.5em;
+  align-items: center;
+  gap: 14px;
+}
+
+.history-row > strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+}
+
+.history-row > time {
+  color: var(--ink-faint);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12px;
+  text-align: right;
+}
+
+.history-track {
+  height: 24px;
+  border-radius: 4px;
+  background: #f1eee6;
+}
+
+/* The gradient belongs to the whole track: a bar shows as much of it as it is
+   long, so its end tells how close the pull came to the guarantee. */
+.history-bar {
+  --veil: transparent;
+  position: relative;
+  width: calc(var(--share) * 100%);
+  height: 100%;
+  border-radius: inherit;
+  background:
+    linear-gradient(var(--veil), var(--veil)),
+    linear-gradient(90deg, var(--green), #7f8f45 55%, var(--gold)) 0 0 / calc(100% / var(--share)) 100%;
+  color: #fff;
+  container-type: inline-size;
+}
+
+.history-bar > span {
+  position: absolute;
+  inset: 0 auto 0 10px;
+  display: flex;
+  align-items: center;
+  font-size: 12px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.history-row--current .history-bar {
+  --veil: rgba(255, 253, 248, 0.62);
+  color: var(--ink);
+}
+
+/* A label that does not fit stands behind the end of its bar. */
+@container (max-width: 54px) {
+  .history-bar > span {
+    left: calc(100% + 8px);
+    color: var(--ink);
+  }
+}
+
+@container (max-width: 82px) {
+  .history-bar--at-least > span {
+    left: calc(100% + 8px);
+    color: var(--ink);
+  }
 }
 
 .pity-grid {
@@ -1828,6 +1919,39 @@ footer p {
   .gold-list {
     display: block;
     padding: 6px 14px 12px;
+  }
+
+  .history-panel .panel-heading {
+    flex-wrap: wrap;
+  }
+
+  .history-account {
+    min-height: 44px;
+  }
+
+  .history-list {
+    padding: 10px 14px 12px;
+  }
+
+  .history-row {
+    min-height: 46px;
+    grid-template-columns: 7.5em minmax(0, 1fr);
+    align-content: center;
+    gap: 0 10px;
+  }
+
+  .history-row--current > strong {
+    grid-row: 1 / span 2;
+  }
+
+  .history-row > time {
+    grid-row: 2;
+    text-align: left;
+  }
+
+  .history-row > .history-track {
+    grid-column: 2;
+    grid-row: 1 / span 2;
   }
 
   .pity-grid {

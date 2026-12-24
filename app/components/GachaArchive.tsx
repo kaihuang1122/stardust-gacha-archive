@@ -58,6 +58,7 @@ import {
   toUigf,
 } from "../lib/uigf";
 import { scopeArchiveForUigf } from "../lib/export-scope";
+import PullHistory from "./PullHistory";
 import "./gacha-archive.css";
 
 const GAME_ORDER: GameKey[] = ["hk4e", "hkrpg", "nap"];
@@ -951,7 +952,7 @@ export default function GachaArchive() {
           <span className="demo-notice__mark" aria-hidden="true">版</span>
           <div>
             <strong>星塵檔案 v{newProgram.version} 已經發布</strong>
-            <p>你正在使用 v{APP_VERSION}。把新版解壓縮到目前的資料夾旁邊，開啟後按「帶入舊版記錄」，就會接著用現有的記錄。</p>
+            <p>你正在使用 v{APP_VERSION}。先關閉程式，再把壓縮檔裡「星塵檔案」資料夾的內容複製到目前的資料夾，並選擇取代檔案。抽卡記錄存在 local\data，不會被動到。</p>
           </div>
           <div className="demo-notice__actions">
             <a href={newProgram.url} target="_blank" rel="noreferrer">查看與下載 ↗</a>
@@ -1138,10 +1139,12 @@ export default function GachaArchive() {
         </article>
       </section>
 
+      <PullHistory pools={poolSummaries} events={pityEvents} showUid={showUid} />
+
       <section className="panel pity-panel">
         <div className="panel-heading">
           <div>
-            <span className="section-index">03</span>
+            <span className="section-index">04</span>
             <div><h2>保底進度</h2><p>依遊戲、帳號與共享保底卡池分開計算</p></div>
           </div>
           <span className="panel-note">依各卡池機制的參考上限</span>
@@ -1191,7 +1194,7 @@ export default function GachaArchive() {
         <div className="records-heading">
           <div className="panel-heading">
             <div>
-              <span className="section-index">04</span>
+              <span className="section-index">05</span>
               <div><h2>記錄明細</h2><p>依名稱、種類或卡池快速尋找</p></div>
             </div>
           </div>

@@ -9,7 +9,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = "Stop"
 
 $script:ServiceName = "StarDustArchive"
-$script:ServiceVersion = "1.3.1"
+$script:ServiceVersion = "1.4.0"
 $script:UigfVersion = "v4.2"
 $script:BindAddress = "127.0.0.1"
 $script:Port = 27183
@@ -2007,8 +2007,8 @@ function Import-ArchiveDocument {
 }
 
 function Find-PreviousArchives {
-    # Every release is unpacked into a folder of its own and starts empty. Older
-    # ones usually stay next to it, so look beside this folder and one level up.
+    # Up to v1.3.1 every release was unpacked into a folder of its own and started
+    # empty. Such folders usually lie side by side, so look there and one level up.
     $appRoot = Split-Path -Parent $script:ScriptRoot
     $appNames = @(@((Split-Path -Leaf $appRoot), "星塵檔案") | Select-Object -Unique)
     $found = New-Object System.Collections.ArrayList
