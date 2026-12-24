@@ -81,6 +81,25 @@
 
 開發環境需要 Node.js 22.13+。安裝依賴後可使用 `pnpm run dev` 預覽、`pnpm run build:all` 建置、`pnpm test` 驗證介面，以及 `pnpm run test:service` 驗證本機服務。服務測試使用暫存資料夾，不會動到 `local/data`；執行前請先關閉星塵檔案。完成前端建置後，在 Windows PowerShell 5.1 執行 `desktop/build.ps1` 會取得官方 WebView2 SDK、編譯 x64 宿主，並在 `desktop/bin` 產生可直接執行的完整目錄；`build/package-release.ps1` 可再建立 Windows 與原始碼壓縮包。
 
+## 版本與發行
+
+原始碼以 git 管理。`main` 是最新的開發狀態；每個發行版本都有同名標籤，標籤內附當時的發行說明。
+
+- `git tag -n1`：列出所有版本。
+- `git show v1.2.0`：查看某一版的發行說明與改動。
+- `git diff v1.1.1 v1.2.0`：比較兩個版本。
+
+v1.0.0 至 v1.2.0 的 commit 由當時的原始碼壓縮包重建，內容逐位元組相同。v1.1.2 的檔案已遺失，因此沒有對應的 commit。
+
+抽卡資料（`local/data/`）、相依套件、桌面程式的建置結果與發行壓縮包都不會進入版本控制；離線前端 `release/app/` 則會，讓桌面程式不必先建置前端也能編譯。
+
+發行新版：
+
+1. 更新版本號：`package.json`、`package-lock.json`、`app/lib/version.ts`、`local/StarDustArchive.ps1`、`desktop/MainForm.cs`、`desktop/Program.cs` 與 `desktop/app.manifest`。`pnpm test` 會檢查是否一致。
+2. 照上一節建置並測試，連同 `release/app/` 一起 commit。
+3. 執行 `build/package-release.ps1`，壓縮包與核對碼會輸出到 `outputs/`。
+4. 建立標籤：`git tag -a v1.3.0 --cleanup=whitespace -F 發行說明.md`。少了 `--cleanup=whitespace`，git 會把 `#` 開頭的 Markdown 標題當成註解刪掉。
+
 ## 格式與研究依據
 
 - [UIGF v4.2 官方規格](https://uigf.org/en/standards/uigf.html)：三款遊戲、多帳號與欄位格式。
