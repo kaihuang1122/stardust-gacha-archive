@@ -58,8 +58,7 @@ $requiredRuntime = @(
     "WebView2Loader.dll",
     "WebView2-LICENSE.txt",
     "local\StarDustArchive.ps1",
-    "local\metadata\genshin-item-map.json",
-    "local\metadata\item-details.json",
+    "local\metadata\item-index.json",
     "local\metadata\HoYo.Gacha-LICENSE-MIT.txt",
     "THIRD-PARTY-NOTICES.md",
     "release\app\index.html"
@@ -82,7 +81,7 @@ foreach ($rootFile in @("LICENSE", "README.md", "THIRD-PARTY-NOTICES.md", $start
 
 $sourceRoot = Join-Path $sourceStage ($appName + "-" + $sourceLabel)
 New-Item -ItemType Directory -Path $sourceRoot -Force | Out-Null
-foreach ($directory in @("app", "build", "db", "drizzle", "examples", "public", "release", "standalone", "tests", "worker")) {
+foreach ($directory in @(".github", "app", "build", "db", "drizzle", "examples", "public", "release", "standalone", "tests", "worker")) {
     $source = Join-Path $projectRoot $directory
     if (Test-Path -LiteralPath $source -PathType Container) {
         Copy-Item -LiteralPath $source -Destination $sourceRoot -Recurse -Force
@@ -129,8 +128,9 @@ foreach ($file in $rootSourceFiles) {
     Copy-Item -LiteralPath (Join-Path $projectRoot $file) -Destination $sourceRoot -Force
 }
 
-$windowsZip = Join-Path $outputRoot ($appName + "-Windows-v" + $Version + ".zip")
-$sourceZip = Join-Path $outputRoot ($appName + "-" + $sourceLabel + "-v" + $Version + ".zip")
+# GitHub drops every Chinese character from the name of an attached file.
+$windowsZip = Join-Path $outputRoot ("StarDustArchive-Windows-v" + $Version + ".zip")
+$sourceZip = Join-Path $outputRoot ("StarDustArchive-source-v" + $Version + ".zip")
 foreach ($zip in @($windowsZip, $sourceZip)) {
     if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip -Force }
 }

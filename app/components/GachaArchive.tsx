@@ -2,7 +2,15 @@
 
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { DEMO_ARCHIVE } from "../lib/demo-data";
-import { getItemLabel } from "../lib/items";
+import { getItemLabel, setItemIndex, type ItemIndex } from "../lib/items";
+import {
+  checkForUpdates,
+  DEFAULT_UPDATE_SETTINGS,
+  loadUpdateSettings,
+  saveUpdateSettings,
+  type UpdateSettings,
+  type UpdateState,
+} from "../lib/updates";
 import { APP_VERSION } from "../lib/version";
 import {
   ALL_ACCOUNTS,
@@ -128,6 +136,20 @@ async function fetchServiceArchive(context: string): Promise<ArchiveState> {
   }
 }
 
+/** Returns the version of the index. Without one, records show the names they hold. */
+async function loadItemIndex(): Promise<string> {
+  try {
+    const response = await fetch("/api/items", { cache: "no-store" });
+    if (!response.ok) throw new Error(`本機道具索引回應異常（HTTP ${response.status}）`);
+    const index = await response.json() as ItemIndex;
+    setItemIndex(index);
+    return index.version;
+  } catch (error) {
+    reportClientError("item_index.load_failed", error, "items");
+    return "";
+  }
+}
+
 function formatRelativeTime(value: string | null): string {
   if (!value) return "尚未同步";
   const date = new Date(value);
@@ -221,7 +243,13 @@ export default function GachaArchive() {
   const [syncProgress, setSyncProgress] = useState<SyncProgress | null>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [fullScan, setFullScan] = useState(false);
+  const [copyingLink, setCopyingLink] = useState<GameKey | null>(null);
+  const [copyResult, setCopyResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [indexVersion, setIndexVersion] = useState("");
   const [updatingIndex, setUpdatingIndex] = useState(false);
+  const [updates, setUpdates] = useState<UpdateState | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [updateSettings, setUpdateSettings] = useState<UpdateSettings>(DEFAULT_UPDATE_SETTINGS);
   const [importingPrevious, setImportingPrevious] = useState(false);
   const [showAllPools, setShowAllPools] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
@@ -254,16 +282,25 @@ export default function GachaArchive() {
         if (!response.ok) throw new Error(`status HTTP ${response.status}`);
         return response.json() as Promise<Omit<ServiceStatus, "available">>;
       });
-      const archiveRequest = fetchServiceArchive("hydrate");
-      const [statusResult, archiveResult] = await Promise.allSettled([
+      const [statusResult, archiveResult, indexResult] = await Promise.allSettled([
         statusRequest,
-        archiveRequest,
+        fetchServiceArchive("hydrate"),
+        loadItemIndex(),
       ]);
       if (cancelled) return;
 
       const serviceAvailable = statusResult.status === "fulfilled";
+      const settings = loadUpdateSettings();
+      setUpdateSettings(settings);
+      if (indexResult.status === "fulfilled") setIndexVersion(indexResult.value);
       if (serviceAvailable) {
         setStatus({ ...statusResult.value, available: true });
+        if (settings.automatic) {
+          checkForUpdates(false).then(
+            (state) => { if (!cancelled) setUpdates(state); },
+            () => undefined, // Being offline is no reason to bother anyone.
+          );
+        }
       } else {
         setStatus({ available: false });
         if (!hasBrowserCopy) setArchive(DEMO_ARCHIVE);
@@ -340,6 +377,9 @@ export default function GachaArchive() {
   const pityEvents = useMemo(() => getPityEvents(gameRecords), [gameRecords]);
   const poolSummaries = useMemo(() => getPoolSummaries(gameRecords), [gameRecords]);
   const visiblePools = showAllPools ? poolSummaries : poolSummaries.slice(0, POOL_PREVIEW_COUNT);
+  const newProgram = updates?.program?.version === updateSettings.skippedVersion
+    ? null
+    : updates?.program;
   const missingItemIds = useMemo(
     () => (archive.source === "demo" ? 0 : countMissingItemIds(archive.records)),
     [archive.records, archive.source],
@@ -413,10 +453,11 @@ export default function GachaArchive() {
   };
 
   const closeSyncModal = () => {
-    if (syncing) return;
+    if (syncing || copyingLink) return;
     setSyncOpen(false);
     setSyncUrl("");
     setSyncError(null);
+    setCopyResult(null);
   };
 
   const handleImport = async (file: File) => {
@@ -483,6 +524,7 @@ export default function GachaArchive() {
     setSyncingGame(automatic ? targetGame : null);
     setSyncProgress(null);
     setSyncError(null);
+    setCopyResult(null);
     try {
       const response = await fetch("/api/sync", {
         method: "POST",
@@ -529,20 +571,75 @@ export default function GachaArchive() {
     }
   };
 
+  const copyLink = async (game: GameKey) => {
+    setCopyingLink(game);
+    setCopyResult(null);
+    setSyncError(null);
+    try {
+      // The service writes the clipboard itself. The link never comes here.
+      const response = await fetch("/api/link/copy", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ game }),
+      });
+      const json = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(json.error?.message ?? "無法複製抽卡網址");
+      const account = json.uid ? ` UID ${maskUid(json.uid)} ` : "";
+      setCopyResult({
+        ok: true,
+        text: `已複製${GAME_META[game].name}${account}的網址，大約可以用到 ${formatRelativeTime(json.expiresAt)}。`,
+      });
+    } catch (error) {
+      setCopyResult({
+        ok: false,
+        text: error instanceof Error ? error.message : "無法複製抽卡網址",
+      });
+    } finally {
+      setCopyingLink(null);
+    }
+  };
+
+  const changeUpdateSettings = (change: Partial<UpdateSettings>) => {
+    const next = { ...updateSettings, ...change };
+    setUpdateSettings(next);
+    saveUpdateSettings(next);
+  };
+
+  const checkUpdates = async () => {
+    setCheckingUpdates(true);
+    try {
+      const state = await checkForUpdates(true);
+      if (state.error) throw new Error(state.error.message);
+      setUpdates(state);
+      if (state.program || state.itemIndex) {
+        // Asking by hand also brings back a version that was skipped before.
+        changeUpdateSettings({ skippedVersion: "" });
+        setToast("有新的版本，說明在頁面上方");
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      } else {
+        setToast("程式與道具索引都是最新的");
+      }
+    } catch (error) {
+      setToast(error instanceof Error ? error.message : "無法檢查更新");
+    } finally {
+      setCheckingUpdates(false);
+    }
+  };
+
   const updateItemIndex = async () => {
     setUpdatingIndex(true);
     try {
-      const response = await fetch("/api/metadata/update", { method: "POST" });
+      const response = await fetch("/api/updates/items", { method: "POST" });
       const json = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(json.error?.message ?? "無法更新道具索引");
+      setIndexVersion(await loadItemIndex());
       setArchive(await fetchServiceArchive("index_refresh"));
+      setUpdates((current) => current && { ...current, itemIndex: null });
+      let summary = json.added > 0 ? `，新增 ${json.added} 個項目` : "";
       if (json.unresolved > 0) {
-        setToast(`索引已更新，但仍有 ${json.unresolved} 筆找不到編號；新道具通常過幾天才會收錄`);
-      } else {
-        setToast(json.namesAdded > 0
-          ? `道具索引已更新，新增 ${json.namesAdded} 個名稱`
-          : "道具索引已是最新");
+        summary += `。仍有 ${json.unresolved} 筆找不到編號，新道具通常過幾天才會收錄`;
       }
+      setToast(`道具索引已更新到 ${json.version}${summary}`);
     } catch (error) {
       setToast(error instanceof Error ? error.message : "無法更新道具索引");
     } finally {
@@ -830,10 +927,7 @@ export default function GachaArchive() {
           <span className="demo-notice__mark" aria-hidden="true">始</span>
           <div>
             <strong>檔案館還是空的</strong>
-            <p>
-              在遊戲裡打開一次抽卡歷史頁面，再按「同步記錄」。如果用過舊版星塵檔案，
-              也可以把旁邊舊資料夾裡的記錄合併進來，舊資料夾不會被更動。
-            </p>
+            <p>在遊戲裡打開一次抽卡歷史頁面，再按「同步記錄」。如果用過舊版星塵檔案，也可以把旁邊舊資料夾裡的記錄合併進來，舊資料夾不會被更動。</p>
           </div>
           <button onClick={importPrevious} disabled={importingPrevious}>
             {importingPrevious ? "讀取中…" : "帶入舊版記錄"}
@@ -841,18 +935,47 @@ export default function GachaArchive() {
         </aside>
       )}
 
-      {status.available && missingItemIds > 0 && (
+      {newProgram && (
+        <aside className="demo-notice">
+          <span className="demo-notice__mark" aria-hidden="true">版</span>
+          <div>
+            <strong>星塵檔案 v{newProgram.version} 已經發布</strong>
+            <p>你正在使用 v{APP_VERSION}。把新版解壓縮到目前的資料夾旁邊，開啟後按「帶入舊版記錄」，就會接著用現有的記錄。</p>
+          </div>
+          <div className="demo-notice__actions">
+            <a href={newProgram.url} target="_blank" rel="noreferrer">查看與下載 ↗</a>
+            <button onClick={() => changeUpdateSettings({ skippedVersion: newProgram.version })}>
+              略過這一版
+            </button>
+          </div>
+        </aside>
+      )}
+
+      {updates?.itemIndex && (
+        <aside className="demo-notice">
+          <span className="demo-notice__mark" aria-hidden="true">新</span>
+          <div>
+            <strong>有新的道具索引（{updates.itemIndex.version}）</strong>
+            <p>
+              收錄了新的角色與武器，不必重新下載程式。
+              {missingItemIds > 0 && `目前有 ${missingItemIds} 筆原神記錄缺少道具編號，更新後多半就會補上。`}
+            </p>
+          </div>
+          <button onClick={updateItemIndex} disabled={updatingIndex}>
+            {updatingIndex ? "更新中…" : "更新索引"}
+          </button>
+        </aside>
+      )}
+
+      {status.available && missingItemIds > 0 && !updates?.itemIndex && (
         <aside className="demo-notice">
           <span className="demo-notice__mark" aria-hidden="true">新</span>
           <div>
             <strong>有 {missingItemIds} 筆原神記錄還沒有道具編號</strong>
-            <p>
-              多半是新版本剛推出的角色或武器，抽數與保底統計不受影響。更新索引會從 api.uigf.org
-              下載公開的道具名稱表，不會送出你的任何資料。
-            </p>
+            <p>多半是新版本剛推出的角色或武器，抽數與保底統計不受影響。等道具索引收錄之後，更新索引就會自動補上。</p>
           </div>
-          <button onClick={updateItemIndex} disabled={updatingIndex}>
-            {updatingIndex ? "更新中…" : "更新道具索引"}
+          <button onClick={checkUpdates} disabled={checkingUpdates}>
+            {checkingUpdates ? "檢查中…" : "檢查更新"}
           </button>
         </aside>
       )}
@@ -1123,7 +1246,10 @@ export default function GachaArchive() {
       <footer>
         <div>
           <span className="brand-glyph" aria-hidden="true">✦</span>
-          <div><strong>星塵檔案 v{APP_VERSION}</strong><p>非官方本機工具，與 HoYoverse／米哈遊無關。</p></div>
+          <div>
+            <strong>星塵檔案 v{APP_VERSION}{indexVersion && <small> · 道具索引 {indexVersion}</small>}</strong>
+            <p>非官方本機工具，與 HoYoverse／米哈遊無關。</p>
+          </div>
         </div>
         <div className="footer-links">
           <a href="https://uigf.org/zh/standards/uigf.html" target="_blank" rel="noreferrer">支援 UIGF v4.2 ↗</a>
@@ -1139,12 +1265,22 @@ export default function GachaArchive() {
           )}
           {status.available && (
             <button
-              onClick={updateItemIndex}
-              disabled={updatingIndex}
-              title="從 api.uigf.org 下載公開的原神道具名稱表；不會送出你的任何資料"
+              onClick={checkUpdates}
+              disabled={checkingUpdates}
+              title="向 GitHub 查詢有沒有新版程式與道具索引；不會送出你的任何資料"
             >
-              {updatingIndex ? "更新索引中…" : "更新道具索引"}
+              {checkingUpdates ? "檢查中…" : "檢查更新"}
             </button>
+          )}
+          {status.available && (
+            <label title="每次啟動時向 GitHub 查詢一次；不會送出你的任何資料">
+              <input
+                type="checkbox"
+                checked={updateSettings.automatic}
+                onChange={(event) => changeUpdateSettings({ automatic: event.target.checked })}
+              />
+              啟動時檢查
+            </label>
           )}
           {status.available && <button onClick={downloadDiagnostics}>下載診斷記錄</button>}
           {status.available && (
@@ -1186,7 +1322,7 @@ export default function GachaArchive() {
                   <button
                     key={game}
                     onClick={() => handleSync(true, game)}
-                    disabled={syncing}
+                    disabled={syncing || copyingLink !== null}
                     aria-label={`自動尋找並同步${GAME_META[game].name}`}
                     aria-busy={syncingGame === game}
                   >
@@ -1250,10 +1386,32 @@ export default function GachaArchive() {
               <button
                 className="button button--dark"
                 onClick={() => handleSync(false)}
-                disabled={syncing || !syncUrl.trim()}
+                disabled={syncing || copyingLink !== null || !syncUrl.trim()}
               >
                 使用這個網址同步
               </button>
+            </div>
+
+            <div className="sync-divider"><span>或複製給其他分析網站</span></div>
+            <div className="link-copy">
+              <p>找出最近在遊戲裡開啟的抽卡網址，確認有效後放進剪貼簿。拿到網址的人在失效前都能讀取你的抽卡紀錄，請只貼到信任的網站。</p>
+              <div className="link-copy__games" role="group" aria-label="選擇要複製網址的遊戲">
+                {GAME_ORDER.map((game) => (
+                  <button
+                    key={game}
+                    onClick={() => copyLink(game)}
+                    disabled={!status.available || syncing || copyingLink !== null}
+                    aria-busy={copyingLink === game}
+                  >
+                    {copyingLink === game ? "確認網址中…" : `複製${GAME_META[game].name}網址`}
+                  </button>
+                ))}
+              </div>
+              {copyResult && (
+                <p className={copyResult.ok ? "link-copy__done" : "sync-error"} role="status">
+                  {copyResult.text}
+                </p>
+              )}
             </div>
 
             <aside className="security-note">

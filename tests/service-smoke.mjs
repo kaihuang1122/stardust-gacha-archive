@@ -87,6 +87,20 @@ try {
   const policy = page.headers.get("content-security-policy") ?? "";
   for (const rule of ["default-src 'none'", "script-src 'self'", "frame-ancestors 'none'"]) assert.ok(policy.includes(rule), rule);
 
+  // The page shows item names from here, and nothing asks GitHub by itself.
+  const items = await expectJson("/api/items");
+  assert.deepEqual(items.json, JSON.parse(await readFile(join(projectRoot, "local", "metadata", "item-index.json"), "utf8")));
+  const updates = await expectJson("/api/updates");
+  assert.deepEqual(updates.json, { checking: false, checkedAt: null, error: null, program: null, itemIndex: null });
+  const nothingNew = await expectJson("/api/updates/items", { method: "POST", headers: originHeaders });
+  assert.equal(nothingNew.response.status, 409);
+  const noGame = await expectJson("/api/link/copy", {
+    method: "POST",
+    headers: { ...originHeaders, "content-type": "application/json" },
+    body: JSON.stringify({ game: "../hk4e" }),
+  });
+  assert.equal(noGame.response.status, 400);
+
   const initial = await expectJson("/api/archive");
   assert.equal(initial.response.status, 200);
   assert.deepEqual(initial.json.hk4e, []);
@@ -223,8 +237,12 @@ try {
     ["/api/sync", "POST"],
     ["/api/import", "POST"],
     ["/api/import/previous", "POST"],
-    ["/api/metadata/update", "POST"],
+    ["/api/link/copy", "POST"],
+    ["/api/updates/check", "POST"],
+    ["/api/updates/items", "POST"],
     ["/api/shutdown", "POST"],
+    ["/api/updates", "GET"],
+    ["/api/items", "GET"],
     ["/api/archive", "GET"],
   ]) {
     const foreign = await fetch(`${baseUrl}${path}`, {
@@ -297,7 +315,7 @@ try {
   assert.doesNotMatch(diagnostics, new RegExp(secret));
   for (const line of diagnostics.split(/\r?\n/).filter(Boolean)) JSON.parse(line);
 
-  console.log("service smoke: status, import, exports, dedupe, diagnostics, static UI, progress stream, foreign origins, foreign host names, path traversal, idle connections, unknown items, and older versions passed");
+  console.log("service smoke: status, import, exports, dedupe, diagnostics, static UI, item index, progress stream, foreign origins, foreign host names, path traversal, idle connections, unknown items, and older versions passed");
 } finally {
   if (service) {
     await fetch(`${baseUrl}/api/shutdown`, { method: "POST", headers: originHeaders }).catch(() => undefined);

@@ -9,7 +9,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = "Stop"
 
 $script:ServiceName = "StarDustArchive"
-$script:ServiceVersion = "1.2.0"
+$script:ServiceVersion = "1.3.0"
 $script:UigfVersion = "v4.2"
 $script:BindAddress = "127.0.0.1"
 $script:Port = 27183
@@ -30,10 +30,10 @@ $script:DataRoot = [IO.Path]::GetFullPath((Join-Path $script:ScriptRoot "data"))
 $script:ArchivePath = [IO.Path]::GetFullPath((Join-Path $script:DataRoot "archive.json"))
 $script:PreviousArchivePath = [IO.Path]::GetFullPath((Join-Path $script:DataRoot "archive.previous.json"))
 $script:ArchiveSealPath = [IO.Path]::GetFullPath((Join-Path $script:DataRoot "archive.seal"))
-$script:GenshinItemMapPath = [IO.Path]::GetFullPath((Join-Path $script:ScriptRoot "metadata\genshin-item-map.json"))
-$script:ItemDetailsPath = [IO.Path]::GetFullPath((Join-Path $script:ScriptRoot "metadata\item-details.json"))
-$script:GenshinItemMapUpdatePath = [IO.Path]::GetFullPath((Join-Path $script:DataRoot "metadata\genshin-item-map.json"))
-$script:GenshinItemMapUpdateUrl = "https://api.uigf.org/dict/genshin/all.json"
+$script:ItemIndexPath = [IO.Path]::GetFullPath((Join-Path $script:ScriptRoot "metadata\item-index.json"))
+$script:ItemIndexUpdatePath = [IO.Path]::GetFullPath((Join-Path $script:DataRoot "item-index.json"))
+# The program is released there as v1.2.3 and the item index as data-2026.12.24.
+$script:ReleaseRepository = "kaihuang1122/stardust-gacha-archive"
 $script:LogRoot = [IO.Path]::GetFullPath((Join-Path $script:DataRoot "logs"))
 $script:LogPath = [IO.Path]::GetFullPath((Join-Path $script:LogRoot "service.jsonl"))
 $script:MaxLogBytes = 2MB
@@ -45,8 +45,11 @@ $script:LastSyncAt = $null
 $script:LastErrorCode = ""
 $script:LastDiagnosticId = ""
 $script:SessionId = [Guid]::NewGuid().ToString("N").Substring(0, 12)
+$script:ItemIndex = $null
 $script:GenshinItemMap = $null
 $script:ItemDetails = $null
+$script:ReleaseRequest = $null
+$script:ReleaseCheck = [pscustomobject]@{ CheckedAt = $null; Error = $null; Program = ""; ItemIndex = $null }
 $script:RepairWarningLogged = $false
 $script:ArchiveStatisticsCache = $null
 $script:ArchiveCache = $null
@@ -314,62 +317,101 @@ function ConvertTo-GenshinNameKey {
     return [regex]::Replace($value, '\s+', ' ')
 }
 
-function Read-GenshinItemMapFile {
+function Read-ItemIndexFile {
     param([Parameter(Mandatory = $true)][string]$Path)
 
     $file = Get-Item -LiteralPath $Path
-    if (($file.Length -le 0) -or ($file.Length -gt 4MB)) { throw "Unexpected metadata size." }
+    if (($file.Length -le 0) -or ($file.Length -gt 4MB)) { throw "Unexpected item index size." }
     $strictUtf8 = New-Object Text.UTF8Encoding -ArgumentList $false, $true
     $document = $strictUtf8.GetString([IO.File]::ReadAllBytes($Path)) | ConvertFrom-Json
     if ([int](Get-ObjectValue -Object $document -Name "schemaVersion" -Default 0) -ne 1) {
-        throw "Unsupported metadata schema."
+        throw "Unsupported item index schema."
+    }
+    $version = [string](Get-ObjectValue -Object $document -Name "version" -Default "")
+    if ($version -notmatch '^\d{4}\.\d{1,2}\.\d{1,2}(?:\.\d{1,4})?$') { throw "Invalid item index version." }
+    return [pscustomobject]@{
+        Path = $Path
+        Version = $version
+        Document = $document
+    }
+}
+
+function Get-ItemIndex {
+    if ($null -ne $script:ItemIndex) { return $script:ItemIndex }
+
+    if (-not (Test-Path -LiteralPath $script:ItemIndexPath -PathType Leaf)) {
+        Throw-PublicError -Status 500 -Code "item_index_missing" -Message "道具索引遺失，請重新解壓縮完整發行包。"
+    }
+    try {
+        $index = Read-ItemIndexFile -Path $script:ItemIndexPath
+    } catch {
+        Write-InternalErrorLog -ErrorRecord $_ -Operation "item_index"
+        Throw-PublicError -Status 500 -Code "item_index_invalid" -Message "道具索引無法讀取，請重新解壓縮完整發行包。"
     }
 
+    # A downloaded index only counts while it is newer than the one in the package.
+    if (Test-Path -LiteralPath $script:ItemIndexUpdatePath -PathType Leaf) {
+        try {
+            $update = Read-ItemIndexFile -Path $script:ItemIndexUpdatePath
+            if ([Version]$update.Version -gt [Version]$index.Version) { $index = $update }
+        } catch {
+            Write-InternalErrorLog -ErrorRecord $_ -Operation "item_index_update"
+        }
+    }
+    $script:ItemIndex = $index
+    return $script:ItemIndex
+}
+
+function ConvertTo-GenshinItemMap {
+    param([Parameter(Mandatory = $true)]$Document)
+
     $map = @{}
-    foreach ($entry in @((Get-ObjectValue -Object $document -Name "items" -Default @()))) {
-        if (($null -eq $entry) -or (@($entry).Count -lt 2)) { throw "Invalid metadata item." }
+    foreach ($entry in @((Get-ObjectValue -Object $Document -Name "genshinNames" -Default @()))) {
+        if (($null -eq $entry) -or (@($entry).Count -lt 2)) { throw "Invalid item index entry." }
         $itemId = [string]$entry[0]
-        if ($itemId -notmatch '^[0-9]+$') { throw "Invalid metadata item id." }
+        if ($itemId -notmatch '^[0-9]+$') { throw "Invalid item id." }
         foreach ($name in @($entry[1])) {
             $key = ConvertTo-GenshinNameKey -Name $name
             if ([string]::IsNullOrWhiteSpace($key)) { continue }
             if ($map.ContainsKey($key) -and (-not [string]::Equals([string]$map[$key], $itemId, [StringComparison]::Ordinal))) {
-                throw "Ambiguous metadata item name."
+                throw "Ambiguous item name."
             }
             $map[$key] = $itemId
         }
     }
-    if ($map.Count -lt 300) { throw "Metadata item count is unexpectedly small." }
+    if ($map.Count -lt 1000) { throw "The item index holds too few names." }
     return $map
 }
 
-function Get-GenshinItemMap {
-    if ($null -ne $script:GenshinItemMap) {
-        return $script:GenshinItemMap
-    }
+function ConvertTo-ItemDetails {
+    param([Parameter(Mandatory = $true)]$Document)
 
-    if (-not (Test-Path -LiteralPath $script:GenshinItemMapPath -PathType Leaf)) {
-        Throw-PublicError -Status 500 -Code "item_metadata_missing" -Message "原神道具索引遺失，請重新解壓縮完整發行包。"
-    }
-    try {
-        $map = Read-GenshinItemMapFile -Path $script:GenshinItemMapPath
-    } catch {
-        Write-InternalErrorLog -ErrorRecord $_ -Operation "item_metadata"
-        Throw-PublicError -Status 500 -Code "item_metadata_invalid" -Message "原神道具索引無法讀取，請重新解壓縮完整發行包。"
-    }
-
-    # A downloaded index only adds names. The reviewed one in the package wins.
-    if (Test-Path -LiteralPath $script:GenshinItemMapUpdatePath -PathType Leaf) {
-        try {
-            $update = Read-GenshinItemMapFile -Path $script:GenshinItemMapUpdatePath
-            foreach ($key in $update.Keys) {
-                if (-not $map.ContainsKey($key)) { $map[$key] = $update[$key] }
+    $details = @{}
+    foreach ($game in @("hk4e", "hkrpg", "nap")) {
+        foreach ($category in @($Document.games.$game)) {
+            foreach ($item in @($category.items)) {
+                $details["$game|$($item[0])"] = [pscustomobject]@{
+                    Name = [string]$item[2]
+                    Type = [string]$category.type
+                    Rank = [string]$item[1]
+                }
             }
-        } catch {
-            Write-InternalErrorLog -ErrorRecord $_ -Operation "item_metadata_update"
         }
     }
-    $script:GenshinItemMap = $map
+    if ($details.Count -lt 500) { throw "The item index holds too few items." }
+    return $details
+}
+
+function Get-GenshinItemMap {
+    if ($null -eq $script:GenshinItemMap) {
+        $index = Get-ItemIndex
+        try {
+            $script:GenshinItemMap = ConvertTo-GenshinItemMap -Document $index.Document
+        } catch {
+            Write-InternalErrorLog -ErrorRecord $_ -Operation "item_index"
+            Throw-PublicError -Status 500 -Code "item_index_invalid" -Message "道具索引無法讀取，請重新解壓縮完整發行包。"
+        }
+    }
     return $script:GenshinItemMap
 }
 
@@ -431,95 +473,164 @@ function Repair-GenshinItemIds {
     }
 }
 
-function ConvertTo-GenshinItemMapDocument {
-    param([Parameter(Mandatory = $true)]$Dictionary)
-
-    # Input: one object per language, each mapping an item name to its id.
-    $namesById = @{}
-    $idByKey = @{}
-    $ambiguous = @{}
-    foreach ($language in $Dictionary.PSObject.Properties) {
-        if (($null -eq $language.Value) -or ($language.Value -isnot [System.Management.Automation.PSCustomObject])) { continue }
-        foreach ($item in $language.Value.PSObject.Properties) {
-            $itemId = [string]$item.Value
-            $key = ConvertTo-GenshinNameKey -Name $item.Name
-            if (($itemId -notmatch '^[0-9]{5,8}$') -or [string]::IsNullOrWhiteSpace($key) -or ($key.Length -gt 128)) { continue }
-            if ($idByKey.ContainsKey($key) -and ($idByKey[$key] -ne $itemId)) {
-                $ambiguous[$key] = $true
-                continue
-            }
-            $idByKey[$key] = $itemId
-            if (-not $namesById.ContainsKey($itemId)) { $namesById[$itemId] = New-Object System.Collections.ArrayList }
-            if (-not $namesById[$itemId].Contains($item.Name)) { [void]$namesById[$itemId].Add($item.Name) }
-        }
-    }
-
-    $items = New-Object System.Collections.ArrayList
-    foreach ($itemId in @($namesById.Keys | Sort-Object { [long]$_ })) {
-        $names = @($namesById[$itemId] | Where-Object { -not $ambiguous.ContainsKey((ConvertTo-GenshinNameKey -Name $_)) })
-        if ($names.Count -gt 0) { [void]$items.Add(@($itemId, $names)) }
-    }
-    return [pscustomobject][ordered]@{
-        schemaVersion = 1
-        generatedAt = [DateTime]::UtcNow.ToString("yyyy-MM-dd")
-        source = [pscustomobject][ordered]@{ project = "UIGF-org/UIGF-API"; url = $script:GenshinItemMapUpdateUrl }
-        items = $items.ToArray()
+function Start-ReleaseCheck {
+    # GitHub can be slow or out of reach. The answer is collected later, so this
+    # single thread stays free for the page.
+    if ($null -ne $script:ReleaseRequest) { return }
+    $client = New-PrivateHttpClient -Release
+    $script:ReleaseRequest = [pscustomobject]@{
+        Client = $client
+        Task = $client.GetAsync("https://api.github.com/repos/$($script:ReleaseRepository)/releases?per_page=100")
     }
 }
 
-function Update-GenshinItemMap {
+function Find-NewestRelease {
+    param(
+        [object[]]$Releases,
+        [Parameter(Mandatory = $true)][string]$TagPattern
+    )
+
+    # GitHub sorts releases by the date of their commit, not by version.
+    $newest = $null
+    foreach ($release in $Releases) {
+        $tag = [regex]::Match([string]$release.tag_name, $TagPattern)
+        if ((-not $tag.Success) -or $release.draft -or $release.prerelease) { continue }
+        $version = $tag.Groups[1].Value
+        if (($null -eq $newest) -or ([Version]$version -gt [Version]$newest.Version)) {
+            $newest = [pscustomobject]@{ Version = $version; Assets = @($release.assets) }
+        }
+    }
+    return $newest
+}
+
+function Complete-ReleaseCheck {
+    $request = $script:ReleaseRequest
+    if (($null -eq $request) -or (-not $request.Task.IsCompleted)) { return }
+
+    $script:ReleaseRequest = $null
+    $check = $script:ReleaseCheck
+    $check.CheckedAt = [DateTime]::UtcNow
+    $check.Error = $null
+    try {
+        $response = $request.Task.GetAwaiter().GetResult()
+        $status = [int]$response.StatusCode
+        if ($status -eq 404) {
+            Throw-PublicError -Status 502 -Code "releases_not_found" -Message "找不到星塵檔案的發布頁面，可能還沒有公開。"
+        }
+        if ($status -in @(403, 429)) {
+            Throw-PublicError -Status 502 -Code "releases_rate_limited" -Message "GitHub 暫時限制了查詢次數，請過一小時再試。"
+        }
+        if ($status -ne 200) { throw "Unexpected status $status." }
+        $releases = $response.Content.ReadAsStringAsync().GetAwaiter().GetResult() | ConvertFrom-Json
+
+        $program = Find-NewestRelease -Releases $releases -TagPattern '^v(\d{1,4}\.\d{1,4}\.\d{1,4})$'
+        $check.Program = if ($null -eq $program) { "" } else { $program.Version }
+        $check.ItemIndex = $null
+        $data = Find-NewestRelease -Releases $releases -TagPattern '^data-(\d{4}\.\d{1,2}\.\d{1,2}(?:\.\d{1,4})?)$'
+        if ($null -ne $data) {
+            foreach ($asset in $data.Assets) {
+                $digest = [regex]::Match([string]$asset.digest, '^sha256:([0-9a-f]{64})$')
+                if (([string]$asset.name -ceq "item-index.json") -and $digest.Success) {
+                    $check.ItemIndex = [pscustomobject]@{ Version = $data.Version; Sha256 = $digest.Groups[1].Value }
+                }
+            }
+        }
+        Write-RunLog -Level Info -Event "releases.checked" -Details ([ordered]@{
+            newestProgram = $check.Program
+            newestItemIndex = if ($null -eq $check.ItemIndex) { "" } else { $check.ItemIndex.Version }
+        })
+    } catch {
+        # What an earlier check found stays available.
+        Write-InternalErrorLog -ErrorRecord $_ -Operation "release_check"
+        $info = Get-PublicErrorInfo -ErrorRecord $_
+        if ($info.Code -eq "internal_error") {
+            $info = [pscustomobject]@{ Code = "releases_unreachable"; Message = "無法連線到 GitHub 檢查更新，請檢查網路後再試。" }
+        }
+        Write-RunLog -Level Warning -Event "releases.check_failed" -Code $info.Code
+        $check.Error = [pscustomobject][ordered]@{ code = $info.Code; message = $info.Message }
+    } finally {
+        $request.Client.Dispose()
+    }
+}
+
+function Get-UpdateStatus {
+    Complete-ReleaseCheck
+    $check = $script:ReleaseCheck
+    $program = $null
+    if ($check.Program -and ([Version]$check.Program -gt [Version]$script:ServiceVersion)) {
+        $program = [pscustomobject][ordered]@{
+            version = $check.Program
+            url = "https://github.com/$($script:ReleaseRepository)/releases/tag/v$($check.Program)"
+        }
+    }
+    $itemIndex = $null
+    if (($null -ne $check.ItemIndex) -and ([Version]$check.ItemIndex.Version -gt [Version](Get-ItemIndex).Version)) {
+        $itemIndex = [pscustomobject]@{ version = $check.ItemIndex.Version }
+    }
+    return [pscustomobject][ordered]@{
+        checking = ($null -ne $script:ReleaseRequest)
+        checkedAt = if ($null -eq $check.CheckedAt) { $null } else { $check.CheckedAt.ToString("o") }
+        error = $check.Error
+        program = $program
+        itemIndex = $itemIndex
+    }
+}
+
+function Update-ItemIndex {
     param([string]$DiagnosticId = "")
 
-    # Runs only when the player presses the update button. It downloads one
-    # public file from a fixed address and sends nothing about the player.
-    $before = (Get-GenshinItemMap).Count
-    $client = New-PrivateHttpClient
+    $available = (Get-UpdateStatus).itemIndex
+    if ($null -eq $available) {
+        Throw-PublicError -Status 409 -Code "item_index_current" -Message "目前沒有更新的道具索引，請先檢查更新。"
+    }
+    $before = (ConvertTo-ItemDetails -Document (Get-ItemIndex).Document).Count
+    $temporaryPath = "$($script:ItemIndexUpdatePath).tmp"
+    $client = New-PrivateHttpClient -Release
     try {
-        $response = Wait-HttpTask -Task $client.GetAsync($script:GenshinItemMapUpdateUrl)
-        try {
-            if ([int]$response.StatusCode -ne 200) { throw "Unexpected status $([int]$response.StatusCode)." }
-            $text = Wait-HttpTask -Task $response.Content.ReadAsStringAsync()
-        } finally {
-            $response.Dispose()
-        }
-        $document = ConvertTo-GenshinItemMapDocument -Dictionary ($text | ConvertFrom-Json)
-        $directory = Split-Path -Parent $script:GenshinItemMapUpdatePath
-        if (-not (Test-Path -LiteralPath $directory -PathType Container)) {
-            [void](New-Item -ItemType Directory -Path $directory -Force)
-        }
-        $temporaryPath = "$($script:GenshinItemMapUpdatePath).tmp"
-        [IO.File]::WriteAllText($temporaryPath, ($document | ConvertTo-Json -Compress -Depth 8), $script:Utf8NoBom)
-        try {
-            # Validate the file exactly as the next start will read it.
-            [void](Read-GenshinItemMapFile -Path $temporaryPath)
-            Move-Item -LiteralPath $temporaryPath -Destination $script:GenshinItemMapUpdatePath -Force
-        } finally {
-            if (Test-Path -LiteralPath $temporaryPath -PathType Leaf) { Remove-Item -LiteralPath $temporaryPath -Force }
-        }
+        $response = Wait-HttpTask -Task $client.GetAsync("https://github.com/$($script:ReleaseRepository)/releases/download/data-$($available.version)/item-index.json")
+        if ([int]$response.StatusCode -ne 200) { throw "Unexpected status $([int]$response.StatusCode)." }
+        $bytes = $response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+        if ((Get-Sha256 -Bytes $bytes) -ne $script:ReleaseCheck.ItemIndex.Sha256) { throw "The download does not match its checksum." }
+
+        # Read the file exactly as the next start will, before it replaces anything.
+        [void][IO.Directory]::CreateDirectory($script:DataRoot)
+        [IO.File]::WriteAllBytes($temporaryPath, $bytes)
+        $index = Read-ItemIndexFile -Path $temporaryPath
+        if ($index.Version -ne $available.version) { throw "The download holds another version." }
+        [void](ConvertTo-GenshinItemMap -Document $index.Document)
+        $added = (ConvertTo-ItemDetails -Document $index.Document).Count - $before
+        Move-Item -LiteralPath $temporaryPath -Destination $script:ItemIndexUpdatePath -Force
     } catch {
-        Write-InternalErrorLog -ErrorRecord $_ -Operation "item_metadata_download" -DiagnosticId $DiagnosticId
-        Throw-PublicError -Status 502 -Code "item_metadata_update_failed" -Message "無法更新道具索引，請檢查網路後再試。原有索引沒有變動。"
+        Write-InternalErrorLog -ErrorRecord $_ -Operation "item_index_download" -DiagnosticId $DiagnosticId
+        Throw-PublicError -Status 502 -Code "item_index_update_failed" -Message "無法更新道具索引，請檢查網路後再試。原有索引沒有變動。"
     } finally {
         $client.Dispose()
+        if (Test-Path -LiteralPath $temporaryPath -PathType Leaf) { Remove-Item -LiteralPath $temporaryPath -Force }
     }
 
-    # Reload both, so stored records that lacked an id are repaired right away.
+    # Read everything again, so stored records that lacked an id get it right away.
+    $script:ItemIndex = $null
     $script:GenshinItemMap = $null
+    $script:ItemDetails = $null
     $script:ArchiveCache = $null
     $script:RepairWarningLogged = $false
-    $archive = Read-Archive
     $unresolved = 0
-    foreach ($account in @($archive.hk4e)) {
+    foreach ($account in @((Read-Archive).hk4e)) {
         foreach ($record in @($account.list)) {
             if ([string]::IsNullOrWhiteSpace([string]$record.item_id)) { $unresolved++ }
         }
     }
-    $namesAdded = (Get-GenshinItemMap).Count - $before
-    Write-RunLog -Level Info -Event "item_metadata.updated" -DiagnosticId $DiagnosticId -Details ([ordered]@{
-        namesAdded = $namesAdded
+    Write-RunLog -Level Info -Event "item_index.updated" -DiagnosticId $DiagnosticId -Details ([ordered]@{
+        version = $available.version
+        added = $added
         unresolved = $unresolved
     })
-    return [pscustomobject][ordered]@{ ok = $true; namesAdded = $namesAdded; unresolved = $unresolved }
+    return [pscustomobject][ordered]@{
+        ok = $true
+        version = $available.version
+        added = $added
+        unresolved = $unresolved
+    }
 }
 
 function New-EmptyArchive {
@@ -557,25 +668,14 @@ function Get-ItemDetails {
         [AllowEmptyString()][string]$ItemId
     )
 
-    # UIGF only requires ids, and some tools export nothing else. This offline
-    # index supplies the category, rarity and name of such records.
+    # UIGF only requires ids, and some tools export nothing else. The item index
+    # supplies the category, rarity and name of such records.
     if ($null -eq $script:ItemDetails) {
         $details = @{}
         try {
-            $document = [IO.File]::ReadAllText($script:ItemDetailsPath, $script:Utf8NoBom) | ConvertFrom-Json
-            foreach ($gameName in @("hk4e", "hkrpg", "nap")) {
-                foreach ($category in @($document.games.$gameName)) {
-                    foreach ($item in @($category.items)) {
-                        $details["$gameName|$($item[0])"] = [pscustomobject]@{
-                            Name = [string]$item[2]
-                            Type = [string]$category.type
-                            Rank = [string]$item[1]
-                        }
-                    }
-                }
-            }
+            $details = ConvertTo-ItemDetails -Document (Get-ItemIndex).Document
         } catch {
-            Write-InternalErrorLog -ErrorRecord $_ -Operation "metadata.details"
+            Write-InternalErrorLog -ErrorRecord $_ -Operation "item_index"
         }
         $script:ItemDetails = $details
     }
@@ -951,15 +1051,22 @@ function Get-ArchiveJson {
     return [string]$script:ArchiveCache.Json
 }
 
-function Get-ArchiveSeal {
+function Get-Sha256 {
     param([Parameter(Mandatory = $true)][byte[]]$Bytes)
 
     $algorithm = [Security.Cryptography.SHA256]::Create()
     try {
-        return "$($script:ServiceVersion) $([BitConverter]::ToString($algorithm.ComputeHash($Bytes)))"
+        return [BitConverter]::ToString($algorithm.ComputeHash($Bytes)).Replace("-", "")
     } finally {
         $algorithm.Dispose()
     }
+}
+
+function Get-ArchiveSeal {
+    param([Parameter(Mandatory = $true)][byte[]]$Bytes)
+
+    # A newer item index can name items that were unknown at the last check.
+    return "$($script:ServiceVersion) $((Get-ItemIndex).Version) $(Get-Sha256 -Bytes $Bytes)"
 }
 
 function Save-ArchiveSeal {
@@ -982,7 +1089,8 @@ function Test-ArchiveSeal {
     param([Parameter(Mandatory = $true)][byte[]]$Bytes)
 
     # Checking every record again is most of the start-up time. A file that is
-    # byte for byte what this version saved last does not need it.
+    # byte for byte what this version saved last, with the same item index, does
+    # not need it.
     try {
         return ([IO.File]::ReadAllText($script:ArchiveSealPath) -ceq (Get-ArchiveSeal -Bytes $Bytes))
     } catch {
@@ -2244,15 +2352,20 @@ function Get-GachaPools {
 }
 
 function New-PrivateHttpClient {
+    param([switch]$Release)
+
+    # A gacha link is a secret, so it goes straight to the official server and
+    # nowhere else. Downloading a release sends nothing about the player: that
+    # may use the system proxy and follow GitHub to its file server.
     [void][Reflection.Assembly]::LoadWithPartialName("System.Net.Http")
     $handler = New-Object Net.Http.HttpClientHandler
-    $handler.AllowAutoRedirect = $false
-    $handler.UseProxy = $false
+    $handler.AllowAutoRedirect = [bool]$Release
+    $handler.UseProxy = [bool]$Release
     $handler.UseCookies = $false
     $handler.AutomaticDecompression = [Net.DecompressionMethods]::GZip -bor [Net.DecompressionMethods]::Deflate
     $client = New-Object Net.Http.HttpClient -ArgumentList $handler, $true
     # The official page itself waits 40 seconds: banner launches are that slow.
-    $client.Timeout = [TimeSpan]::FromSeconds(45)
+    $client.Timeout = [TimeSpan]::FromSeconds($(if ($Release) { 20 } else { 45 }))
     $client.MaxResponseContentBufferSize = 4MB
     $client.DefaultRequestHeaders.UserAgent.ParseAdd("StarDustArchive/$($script:ServiceVersion)")
     return $client
@@ -3253,6 +3366,129 @@ function Find-GachaUrlCandidates {
     }
 }
 
+function Throw-NoLinkFound {
+    param([bool]$ScanFailed, [bool]$GameSeen)
+
+    if ($ScanFailed) {
+        Throw-PublicError -Status 500 -Code "discovery_failed" -Message "搜尋遊戲紀錄時發生錯誤，請下載診斷記錄回報。手動貼上抽卡紀錄頁的網址仍然可以同步。"
+    }
+    if (-not $GameSeen) {
+        Throw-PublicError -Status 404 -Code "game_not_found" -Message "在這台電腦找不到這款遊戲的安裝位置或紀錄檔。請先啟動一次遊戲並開啟抽卡紀錄頁；手動貼上網址也可以同步。"
+    }
+    Throw-PublicError -Status 404 -Code "gacha_url_not_found" -Message "找到了遊戲，但紀錄與快取中沒有抽卡網址。請在遊戲內開啟抽卡紀錄頁（等記錄顯示出來）後再試一次；手動貼上網址也可以同步。"
+}
+
+function Throw-LinkRefused {
+    param(
+        [Parameter(Mandatory = $true)]$Info,
+        [Parameter(Mandatory = $true)]$Candidate
+    )
+
+    $message = [string]$Info.Message
+    if (($Candidate.SourceKind -ne "manual") -and ($Candidate.ObservedAt.Year -gt 2000)) {
+        $opened = $Candidate.ObservedAt.ToLocalTime().ToString("yyyy/MM/dd HH:mm", [Globalization.CultureInfo]::InvariantCulture)
+        $message = "找到的抽卡網址已過期（最近一次約在 $opened 開啟，網址只有 24 小時效期）。請在遊戲內重新開啟抽卡紀錄，再回來試一次。"
+    }
+    Throw-PublicError -Status ([int]$Info.Status) -Code ([string]$Info.Code) -Message $message
+}
+
+function Get-LinkAccount {
+    param(
+        [Parameter(Mandatory = $true)]$Client,
+        [Parameter(Mandatory = $true)]$Captured
+    )
+
+    # Any answer proves that the link works. The first record names the account;
+    # an account that never pulled has none.
+    foreach ($pool in @(Get-GachaPools -Game $Captured.Game | Where-Object { -not $_.Optional })) {
+        $alias = [string](Get-ObjectValue -Object $pool -Name "Alias" -Default "")
+        $uri = New-GachaPageUri -Captured $Captured -PoolType $pool.Type -PoolAlias $alias -EndId "0"
+        $items = (Get-GachaPageItems -Data (Invoke-GachaPage -Client $Client -Uri $uri -Once)).Items
+        if ($items.Count -gt 0) { return [string](Get-ObjectValue -Object $items[0] -Name "uid" -Default "") }
+        Wait-SyncDelay -Milliseconds 120
+    }
+    return ""
+}
+
+function New-ShareableGachaUrl {
+    param([Parameter(Mandatory = $true)]$Captured)
+
+    # The game's own link also describes the computer it runs on. Other tools
+    # need only this part.
+    $query = @{}
+    foreach ($name in @("authkey", "authkey_ver", "sign_type", "auth_appid", "game_biz", "lang", "region")) {
+        $value = [string](Get-ObjectValue -Object $Captured.Query -Name $name -Default "")
+        if ($value) { $query[$name] = $value }
+    }
+    $builder = New-Object UriBuilder -ArgumentList (ConvertTo-OfficialGachaApiUri -SourceUri $Captured.Uri -Game $Captured.Game)
+    $builder.Query = ConvertTo-QueryString -Values $query
+    return $builder.Uri.AbsoluteUri
+}
+
+function Set-ClipboardSecret {
+    param([Parameter(Mandatory = $true)][string]$Text)
+
+    # Windows can keep a history of the clipboard (Win+V) and send it to other
+    # devices. These formats ask it, and other clipboard tools, to leave this out.
+    Add-Type -AssemblyName System.Windows.Forms
+    $data = New-Object Windows.Forms.DataObject
+    $data.SetData([Windows.Forms.DataFormats]::UnicodeText, $Text)
+    foreach ($format in @("ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard")) {
+        $data.SetData($format, (New-Object IO.MemoryStream -ArgumentList (,(New-Object byte[] 4))))
+    }
+    try {
+        [Windows.Forms.Clipboard]::SetDataObject($data, $true, 10, 100)
+    } catch {
+        Write-InternalErrorLog -ErrorRecord $_ -Operation "clipboard"
+        Throw-PublicError -Status 503 -Code "clipboard_unavailable" -Message "剪貼簿正被其他程式使用，請再試一次。"
+    }
+}
+
+function Copy-GachaLink {
+    param(
+        [Parameter(Mandatory = $true)][string]$Game,
+        [string]$DiagnosticId = ""
+    )
+
+    # The link goes to the clipboard from here. The page, the log and the answer
+    # to the request never hold it.
+    try {
+        $discovery = Find-GachaUrlCandidates -Game $Game -DiagnosticId $DiagnosticId
+    } catch {
+        Write-InternalErrorLog -ErrorRecord $_ -Operation "discovery" -DiagnosticId $DiagnosticId -Game $Game
+        Throw-NoLinkFound -ScanFailed $true
+    }
+    if (@($discovery.Candidates).Count -eq 0) { Throw-NoLinkFound -GameSeen $discovery.GameSeen }
+
+    $refused = $null
+    $client = New-PrivateHttpClient
+    try {
+        foreach ($candidate in $discovery.Candidates) {
+            try {
+                $uid = Get-LinkAccount -Client $client -Captured $candidate.Captured
+            } catch {
+                $info = Get-PublicErrorInfo -ErrorRecord $_
+                if ($info.Code -notin @("gacha_url_expired", "gacha_url_invalid")) { throw }
+                if ($null -eq $refused) { $refused = [pscustomobject]@{ Info = $info; Candidate = $candidate } }
+                continue
+            }
+            Set-ClipboardSecret -Text (New-ShareableGachaUrl -Captured $candidate.Captured)
+            Write-RunLog -Level Info -Event "link.copied" -DiagnosticId $DiagnosticId -Game $Game -Details ([ordered]@{
+                ageHours = [Math]::Round(([DateTime]::UtcNow - $candidate.ObservedAt).TotalHours, 1)
+            })
+            return [pscustomobject][ordered]@{
+                ok = $true
+                game = $Game
+                uid = $uid
+                expiresAt = $candidate.ObservedAt.AddHours(24).ToString("o")
+            }
+        }
+    } finally {
+        $client.Dispose()
+    }
+    Throw-LinkRefused -Info $refused.Info -Candidate $refused.Candidate
+}
+
 function Read-GachaPool {
     param(
         [Parameter(Mandatory = $true)]$Client,
@@ -3510,14 +3746,7 @@ function Invoke-GameSync {
         }
     }
 
-    if ($succeeded -eq 0) {
-        $message = [string]$refused.Info.Message
-        if (($refused.Candidate.SourceKind -ne "manual") -and ($refused.Candidate.ObservedAt.Year -gt 2000)) {
-            $opened = $refused.Candidate.ObservedAt.ToLocalTime().ToString("yyyy/MM/dd HH:mm", [Globalization.CultureInfo]::InvariantCulture)
-            $message = "找到的抽卡網址已過期（最近一次約在 $opened 開啟，網址只有 24 小時效期）。請在遊戲內重新開啟抽卡紀錄，再回來同步。"
-        }
-        Throw-PublicError -Status ([int]$refused.Info.Status) -Code ([string]$refused.Info.Code) -Message $message
-    }
+    if ($succeeded -eq 0) { Throw-LinkRefused -Info $refused.Info -Candidate $refused.Candidate }
 
     $result = [ordered]@{
         game = $Game
@@ -3613,15 +3842,7 @@ function Invoke-ArchiveSync {
                 $resultByGame[$game] = [pscustomobject][ordered]@{ game = $game; status = "not_found"; added = 0; pages = 0 }
             }
         }
-        if ($candidatesByGame.Count -eq 0) {
-            if ($scanFailed) {
-                Throw-PublicError -Status 500 -Code "discovery_failed" -Message "搜尋遊戲紀錄時發生錯誤。請下載診斷記錄回報，或先手動貼上抽卡紀錄頁的網址。"
-            }
-            if (-not $gameSeen) {
-                Throw-PublicError -Status 404 -Code "game_not_found" -Message "在這台電腦找不到這款遊戲的安裝位置或紀錄檔。請先啟動一次遊戲並開啟抽卡紀錄頁，或手動貼上網址。"
-            }
-            Throw-PublicError -Status 404 -Code "gacha_url_not_found" -Message "找到了遊戲，但紀錄與快取中沒有抽卡網址。請在遊戲內開啟抽卡紀錄頁（等記錄顯示出來）後再同步，或手動貼上網址。"
-        }
+        if ($candidatesByGame.Count -eq 0) { Throw-NoLinkFound -ScanFailed $scanFailed -GameSeen $gameSeen }
     }
 
     $working = $BaseArchive
@@ -3754,9 +3975,40 @@ function Handle-ApiRequest {
         return
     }
 
-    if (($Method -eq "POST") -and ($Path -eq "/api/metadata/update")) {
+    if (($Method -eq "POST") -and ($Path -eq "/api/link/copy")) {
         Test-RequestOrigin -Request $Context.Request
-        Write-JsonResponse -Context $Context -Value (Update-GenshinItemMap -DiagnosticId ([string]$Context.DiagnosticId))
+        $body = Read-RequestJson -Request $Context.Request -MaximumBytes $script:MaxSyncBodyBytes
+        $game = [string](Get-ObjectValue -Object $body -Name "game" -Default "")
+        if ($game -notin @("hk4e", "hkrpg", "nap")) {
+            Throw-PublicError -Status 400 -Code "invalid_game" -Message "game 必須是 hk4e、hkrpg 或 nap。"
+        }
+        Write-JsonResponse -Context $Context -Value (Copy-GachaLink -Game $game -DiagnosticId ([string]$Context.DiagnosticId))
+        return
+    }
+
+    if (($Method -eq "GET") -and ($Path -eq "/api/items")) {
+        Test-RequestOrigin -Request $Context.Request
+        $bytes = [IO.File]::ReadAllBytes((Get-ItemIndex).Path)
+        Write-ResponseBytes -Context $Context -Status 200 -ContentType "application/json; charset=utf-8" -Bytes $bytes -NoStore
+        return
+    }
+
+    if (($Method -eq "GET") -and ($Path -eq "/api/updates")) {
+        Test-RequestOrigin -Request $Context.Request
+        Write-JsonResponse -Context $Context -Value (Get-UpdateStatus)
+        return
+    }
+
+    if (($Method -eq "POST") -and ($Path -eq "/api/updates/check")) {
+        Test-RequestOrigin -Request $Context.Request
+        Start-ReleaseCheck
+        Write-JsonResponse -Context $Context -Value (Get-UpdateStatus)
+        return
+    }
+
+    if (($Method -eq "POST") -and ($Path -eq "/api/updates/items")) {
+        Test-RequestOrigin -Request $Context.Request
+        Write-JsonResponse -Context $Context -Value (Update-ItemIndex -DiagnosticId ([string]$Context.DiagnosticId))
         return
     }
 

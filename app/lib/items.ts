@@ -1,15 +1,25 @@
-import details from "../../local/metadata/item-details.json";
-import type { PullRecord } from "./types";
+import type { GameKey, PullRecord } from "./types";
 
 export interface ItemLabel {
   name: string;
   type: string;
 }
 
-const LABELS = new Map<string, ItemLabel>();
-for (const [game, groups] of Object.entries(details.games)) {
-  for (const { type, items } of groups) {
-    for (const [id, , name] of items) LABELS.set(`${game}:${id}`, { name: String(name), type });
+/** The part of local/metadata/item-index.json that the page uses. */
+export interface ItemIndex {
+  version: string;
+  games: Record<GameKey, { type: string; items: [id: string, rank: number, name: string][] }[]>;
+}
+
+const labels = new Map<string, ItemLabel>();
+
+/** The service holds the index, because it can be newer than this page. */
+export function setItemIndex({ games }: ItemIndex): void {
+  labels.clear();
+  for (const [game, groups] of Object.entries(games)) {
+    for (const { type, items } of groups) {
+      for (const [id, , name] of items) labels.set(`${game}:${id}`, { name, type });
+    }
   }
 }
 
@@ -19,5 +29,5 @@ for (const [game, groups] of Object.entries(details.games)) {
  * every export still hold the official answer.
  */
 export function getItemLabel(record: PullRecord): ItemLabel {
-  return LABELS.get(`${record.game}:${record.itemId}`) ?? { name: record.name, type: record.itemType };
+  return labels.get(`${record.game}:${record.itemId}`) ?? { name: record.name, type: record.itemType };
 }

@@ -10,7 +10,7 @@ import {
   normalizeAccountFilter,
 } from "../app/lib/accounts";
 import { scopeArchiveForUigf } from "../app/lib/export-scope";
-import { getItemLabel } from "../app/lib/items";
+import { getItemLabel, setItemIndex, type ItemIndex } from "../app/lib/items";
 import { getMonthlyBuckets, getPityEvents, getPoolSummaries } from "../app/lib/stats";
 import {
   describeSyncProgress,
@@ -36,6 +36,7 @@ import {
   toCsv,
   toUigf,
 } from "../app/lib/uigf";
+import { checkForUpdates, loadUpdateSettings, saveUpdateSettings, type UpdateState } from "../app/lib/updates";
 import { APP_VERSION } from "../app/lib/version";
 
 function fixture() {
@@ -170,7 +171,7 @@ test("reports sections it cannot store instead of dropping them silently", () =>
   assert.equal(countUnsupportedRecords({ ...fixture(), hk4e_ugc: [{ uid: "1", list: [{}, {}] }, { uid: "2", list: [{}] }] }), 3);
 });
 
-test("shows Traditional Chinese names without touching the stored record", () => {
+test("shows Traditional Chinese names without touching the stored record", async () => {
   const record = {
     id: "1", item_id: "20019", name: "调和", item_type: "光锥", rank_type: "3", count: "1",
     time: "2026-08-16 01:36:00", gacha_type: "1", gacha_id: "1001",
@@ -179,6 +180,8 @@ test("shows Traditional Chinese names without touching the stored record", () =>
     info: { version: "v4.2", export_timestamp: "1786845360", export_app: "x", export_app_version: "1" },
     hkrpg: [{ uid: "800000001", timezone: 8, lang: "zh-cn", list: [record, { ...record, id: "2", item_id: "99999999", name: "新光锥" }] }],
   }, "import");
+  assert.deepEqual(archive.records.map(getItemLabel)[0], { name: "调和", type: "光锥" }, "names without an index");
+  setItemIndex(JSON.parse(await readFile(new URL("../local/metadata/item-index.json", import.meta.url), "utf8")) as ItemIndex);
   assert.deepEqual(archive.records.map(getItemLabel), [
     { name: "調和", type: "光錐" },
     { name: "新光锥", type: "光锥" },
@@ -186,6 +189,50 @@ test("shows Traditional Chinese names without touching the stored record", () =>
   const exported = toUigf(archive).hkrpg?.[0];
   assert.equal(exported?.lang, "zh-cn");
   assert.equal(exported?.list[0].name, "调和");
+});
+
+test("waits for the service to hear from GitHub, but not more often than needed", async (context) => {
+  const answer: UpdateState = {
+    checking: false, checkedAt: new Date().toISOString(), error: null, program: null, itemIndex: { version: "2027.01.13" },
+  };
+  const calls: string[] = [];
+  const respondWith = (...states: Partial<UpdateState>[]) => {
+    calls.length = 0;
+    context.mock.method(globalThis, "fetch", async (path: string, init: RequestInit) => {
+      calls.push(`${init.method} ${path}`);
+      return Response.json({ ...answer, ...states.shift() });
+    });
+  };
+  const [get, post] = ["GET /api/updates", "POST /api/updates/check"];
+
+  respondWith({ checkedAt: null, itemIndex: null }, { checking: true }, { checking: true }, {});
+  assert.deepEqual(await checkForUpdates(false), answer);
+  assert.deepEqual(calls, [get, post, get, get]);
+
+  respondWith({});
+  await checkForUpdates(false);
+  assert.deepEqual(calls, [get], "a recent answer is enough");
+  respondWith({}, {});
+  await checkForUpdates(true);
+  assert.deepEqual(calls, [get, post], "asking by hand always asks GitHub");
+  for (const stale of [{ checkedAt: "2026-12-01T00:00:00Z" }, { error: { code: "x", message: "offline" } }]) {
+    respondWith(stale, {});
+    await checkForUpdates(false);
+    assert.deepEqual(calls, [get, post], JSON.stringify(stale));
+  }
+});
+
+test("remembers whether to look for updates", () => {
+  const store = new Map<string, string>();
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    value: { getItem: (key: string) => store.get(key) ?? null, setItem: (key: string, value: string) => store.set(key, value) },
+  });
+  assert.deepEqual(loadUpdateSettings(), { automatic: true, skippedVersion: "" });
+  saveUpdateSettings({ automatic: false, skippedVersion: "1.4.0" });
+  assert.deepEqual(loadUpdateSettings(), { automatic: false, skippedVersion: "1.4.0" });
+  store.forEach((_, key) => store.set(key, "{"));
+  assert.deepEqual(loadUpdateSettings(), { automatic: true, skippedVersion: "" });
 });
 
 test("supports the pools added in 2026 and pools it has never heard of", () => {

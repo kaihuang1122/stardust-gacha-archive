@@ -16,26 +16,6 @@ function Get-GameRecordCount {
     return $count
 }
 
-function Set-DictionaryResponse {
-    # Stands in for the HTTP client, so no test needs the network.
-    param([string]$Text, [int]$Status = 200)
-    [void][Reflection.Assembly]::LoadWithPartialName("System.Net.Http")
-    $script:DictionaryText = $Text
-    $script:DictionaryStatus = $Status
-}
-function New-PrivateHttpClient {
-    $client = New-Object psobject
-    $client | Add-Member -MemberType ScriptMethod -Name GetAsync -Value {
-        param($Url)
-        $script:RequestedUrl = [string]$Url
-        $message = New-Object Net.Http.HttpResponseMessage -ArgumentList ([Net.HttpStatusCode]$script:DictionaryStatus)
-        $message.Content = New-Object Net.Http.StringContent -ArgumentList $script:DictionaryText
-        return [Threading.Tasks.Task]::FromResult([Net.Http.HttpResponseMessage]$message)
-    }
-    $client | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }
-    return $client
-}
-
 try {
     $official = Get-Content -LiteralPath (Join-Path $PSScriptRoot "fixtures\hk4e-official-response-missing-item-id.json") -Raw -Encoding UTF8 | ConvertFrom-Json
     $legacy = Get-Content -LiteralPath (Join-Path $PSScriptRoot "fixtures\uigf-v4.2-empty-hk4e-item-id.json") -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -52,11 +32,11 @@ try {
     }
 
     # --- Official responses ---------------------------------------------------
-    for ($itemIndex = 0; $itemIndex -lt @($official.data.list).Count; $itemIndex++) {
-        $item = $official.data.list[$itemIndex]
+    for ($position = 0; $position -lt @($official.data.list).Count; $position++) {
+        $item = $official.data.list[$position]
         Assert-True ($null -eq $item.PSObject.Properties["item_id"]) "The official-response fixture unexpectedly contains item_id."
         $record = Convert-ApiItemToRecord -Item $item -Game "hk4e" -PoolType "301"
-        Assert-Equal $record.item_id $expectedIds[$itemIndex] "A missing Genshin item_id was not filled in."
+        Assert-Equal $record.item_id $expectedIds[$position] "A missing Genshin item_id was not filled in."
         Assert-Equal $record.id $item.id "Conversion changed the record id."
         Assert-Equal $record.name $item.name "Conversion changed the item name."
     }
@@ -138,41 +118,8 @@ try {
     Assert-Equal @($repairedItems | Where-Object name -eq $knownWeaponName)[0].item_id "15304" "Repair did not resolve the known weapon."
     Assert-Equal @($repairedItems | Where-Object name -eq $unknownName)[0].item_id "" "Repair invented an id."
     Assert-Equal (Repair-GenshinItemIds -Archive $repair.Archive).Repaired 0 "A second repair was not idempotent."
-
-    # --- Updating the index on request ----------------------------------------
-    Save-Archive -Archive (ConvertTo-NormalizedArchive -Document $repair.Archive)
-    $bundledCount = (Get-GenshinItemMap).Count
-
-    # A broken download never replaces a working index.
-    foreach ($case in @(@("not json", 200), @('{"cht":{"A":10000001}}', 200), @("{}", 503))) {
-        Set-DictionaryResponse -Text $case[0] -Status $case[1]
-        [void](Assert-PublicError -Code "item_metadata_update_failed" -Message "A bad index was accepted: $($case[0])" -Action { Update-GenshinItemMap })
-        Assert-True (-not (Test-Path -LiteralPath $script:GenshinItemMapUpdatePath)) "A bad index was saved."
-        Assert-Equal (Get-GenshinItemMap).Count $bundledCount "A bad index changed the working one."
-    }
-
-    $names = [ordered]@{ $unknownName = 10000777; "Alyosha" = 10009999; "Traveler" = 5; "Ambiguous" = 10000501 }
-    for ($number = 0; $number -lt 320; $number++) { $names["Test item $number"] = 10001000 + $number }
-    $dictionary = [ordered]@{ en = $names; ko = [ordered]@{ "Ambiguous" = 10000502; "Second language" = 10000777 } }
-    Set-DictionaryResponse -Text ($dictionary | ConvertTo-Json -Depth 4)
-    $update = Update-GenshinItemMap
-    Assert-Equal $script:RequestedUrl "https://api.uigf.org/dict/genshin/all.json" "The index is not read from the fixed address."
-    Assert-Equal $update.unresolved 0 "The stored record did not get its id after the update."
-    Assert-Equal @((Read-Archive).hk4e | ForEach-Object { $_.list } | Where-Object name -eq $unknownName)[0].item_id "10000777" "The repaired id was not stored."
-    Assert-Equal (Get-GenshinItemId -Name "Second language") "10000777" "Other languages were not read."
-    Assert-Equal (Get-GenshinItemId -Name "Alyosha") "10000148" "The download overruled the reviewed index."
-    foreach ($name in @("Ambiguous", "Traveler")) {
-        [void](Assert-PublicError -Code "unresolved_item_id" -Message "An unusable entry was accepted: $name" -Action { Get-GenshinItemId -Name $name })
-    }
-
-    # The update survives a restart, and a damaged one is ignored.
-    $script:GenshinItemMap = $null
-    Assert-Equal (Get-GenshinItemId -Name $unknownName) "10000777" "The updated index was not loaded again."
-    [IO.File]::WriteAllText($script:GenshinItemMapUpdatePath, "{")
-    $script:GenshinItemMap = $null
-    Assert-Equal (Get-GenshinItemMap).Count $bundledCount "A damaged update broke the bundled index."
 } finally {
     Remove-ServiceFixture -Path $fixtureRoot
 }
 
-Write-Output "item ID regression: current characters, official responses, unknown items, Lightrace marks, archive repair, and index updates passed"
+Write-Output "item ID regression: current characters, official responses, unknown items, Lightrace marks, and archive repair passed"

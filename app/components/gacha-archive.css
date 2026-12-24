@@ -443,13 +443,21 @@ button {
   font-size: 12px;
 }
 
-.demo-notice button {
+.demo-notice button,
+.demo-notice a {
   border: 0;
   background: transparent;
   color: #785619;
   font-size: 12px;
   font-weight: 800;
+  text-decoration: none;
   cursor: pointer;
+}
+
+.demo-notice__actions {
+  display: flex;
+  align-items: center;
+  gap: 14px;
 }
 
 .archive-scope {
@@ -1144,6 +1152,12 @@ footer strong {
   font-size: 13px;
 }
 
+footer small {
+  color: var(--ink-faint);
+  font-size: 12px;
+  font-weight: 400;
+}
+
 footer p {
   margin: 4px 0 0;
   color: var(--ink-faint);
@@ -1175,6 +1189,18 @@ footer p {
 
 .footer-links button:hover {
   color: #9a4f42;
+}
+
+.footer-links label {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+}
+
+.footer-links input {
+  margin: 0;
+  accent-color: var(--green);
 }
 
 .sync-modal::backdrop {
@@ -1493,6 +1519,63 @@ footer p {
   margin-top: 8px;
 }
 
+.link-copy p {
+  margin: 0 0 10px;
+  color: var(--ink-faint);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.link-copy__games {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px;
+}
+
+.link-copy__games button {
+  min-height: 36px;
+  padding: 0 8px;
+  border: 1px solid var(--line-dark);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.link-copy__games button:hover:not(:disabled) {
+  border-color: var(--green);
+  color: var(--green);
+}
+
+.link-copy__games button:disabled {
+  cursor: default;
+  opacity: 0.62;
+}
+
+.link-copy__games button[aria-busy="true"] {
+  border-color: var(--green);
+  cursor: wait;
+  opacity: 1;
+}
+
+.link-copy .sync-error,
+.link-copy .link-copy__done {
+  margin: 10px 0 0;
+}
+
+.link-copy .sync-error {
+  color: #7d3524;
+}
+
+.link-copy .link-copy__done {
+  padding: 11px 12px;
+  border: 1px solid #a9c3b8;
+  border-radius: 8px;
+  background: #edf6f1;
+  color: #2a5a4b;
+}
+
 .security-note {
   margin-top: 18px;
   padding: 12px;
@@ -1665,7 +1748,8 @@ footer p {
     grid-template-columns: auto 1fr;
   }
 
-  .demo-notice button {
+  .demo-notice > button,
+  .demo-notice__actions {
     grid-column: 2;
     justify-self: start;
     min-height: 36px;

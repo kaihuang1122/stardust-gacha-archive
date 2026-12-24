@@ -1,0 +1,64 @@
+# Looks for new characters and weapons, and publishes them as a release of their
+# own: data-<date>. Installed programs find it without a new program version.
+# When a check in build/update-item-index.mjs objects, the run fails and GitHub
+# tells the owner. If the listed changes are right, start it by hand and accept.
+name: 更新道具索引
+
+on:
+  schedule:
+    # 11:17 and 23:17 in Taiwan. Game updates usually end around 11:00.
+    - cron: "17 3,15 * * *"
+  workflow_dispatch:
+    inputs:
+      accept:
+        description: 我看過上次失敗時列出的變動，確認沒有問題，照樣發布
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency: item-index
+
+jobs:
+  update:
+    # The program reads the index with Windows PowerShell 5.1, so this does too.
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: 尋找新的角色與武器
+        run: node build/update-item-index.mjs ${{ inputs.accept && '--accept' || '' }}
+
+      - name: 測試並提交新的索引
+        run: |
+          if git diff --quiet -- local/metadata/item-index.json; then exit 0; fi
+          for test in item-id update; do
+            powershell -NoProfile -ExecutionPolicy Bypass -File "tests/$test-regression.ps1"
+          done
+          version=$(node -p 'require("./local/metadata/item-index.json").version')
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "chore: 更新道具索引 (data-$version)" -- local/metadata/item-index.json
+          git push
+
+      # Runs every time: it also publishes the first index, and one whose release
+      # failed after the commit.
+      - name: 發布尚未發布的索引
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(node -p 'require("./local/metadata/item-index.json").version')
+          draft=$(gh release view "data-$version" --json isDraft --jq .isDraft || true)
+          if [ "$draft" = "false" ]; then exit 0; fi
+          if [ ! -f work/item-index-notes.md ]; then
+            mkdir -p work
+            node build/update-item-index.mjs --notes > work/item-index-notes.md
+          fi
+          gh release create "data-$version" local/metadata/item-index.json \
+            --title "道具索引 $version" --notes-file work/item-index-notes.md \
+            --target "$(git rev-parse HEAD)" --latest=false

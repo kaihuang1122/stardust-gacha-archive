@@ -111,6 +111,29 @@ test("offers explicit full, current-game, and current-account UIGF exports", asy
   assert.doesNotMatch(component, /filenameScope\s*=.*\$\{selectedAccount\.uid\}/);
 });
 
+test("copies a link without ever holding it, and warns about sharing it", async () => {
+  const component = await readFile(
+    new URL("../app/components/GachaArchive.tsx", import.meta.url),
+    "utf8",
+  );
+
+  assert.match(component, /fetch\("\/api\/link\/copy"/);
+  assert.doesNotMatch(component, /navigator\.clipboard|json\.url/);
+  assert.match(component, /請只貼到信任的網站/);
+});
+
+test("looks for updates through the local service only, and can be told not to", async () => {
+  const [component, updates] = await Promise.all([
+    readFile(new URL("../app/components/GachaArchive.tsx", import.meta.url), "utf8"),
+    readFile(new URL("../app/lib/updates.ts", import.meta.url), "utf8"),
+  ]);
+
+  assert.doesNotMatch(updates, /https?:/);
+  assert.match(component, /if \(settings\.automatic\)/);
+  assert.match(component, /啟動時檢查/);
+  assert.match(component, /略過這一版/);
+});
+
 test("bridges the footer shutdown action to the desktop host", async () => {
   const component = await readFile(
     new URL("../app/components/GachaArchive.tsx", import.meta.url),
