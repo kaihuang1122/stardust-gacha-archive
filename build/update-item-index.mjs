@@ -2,7 +2,8 @@
 // of every item in the three games. The workflow .github/workflows/item-index.yml
 // runs this twice a day and publishes the result without a person looking at it.
 // New items and corrected names are fine; anything that would change what is
-// already stored on a player's computer stops the run.
+// already stored on a player's computer stops the run. The pictures of the items
+// follow the index (see item-images.mjs); a change to either makes a new version.
 //
 //   node build/update-item-index.mjs            write a new version if there is one
 //   node build/update-item-index.mjs --accept   write it even if a check objects
@@ -11,6 +12,7 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { describeImages, readImages, updateImages, writeImages } from "./item-images.mjs";
 
 const SOURCE_URL = "https://hoyo-gacha-v1.lgou2w.com/GachaMetadata/v2/index.json";
 const DICTIONARY_URL = "https://api.uigf.org/dict/genshin/all.json";
@@ -190,7 +192,7 @@ export function findProblems(before, after, dictionary = null) {
   return problems;
 }
 
-export function describeIndex(index, changes = null) {
+export function describeIndex(index, changes = null, images = "") {
   const lines = [];
   for (const { key, name: game } of GAMES) {
     const added = changes?.added.filter((item) => item.game === key) ?? [];
@@ -203,11 +205,11 @@ export function describeIndex(index, changes = null) {
   }
   const totals = GAMES.map(({ key, name }) => `${name} ${listItems(index.games[key]).length}`).join("、");
   lines.push(
-    `共收錄${totals} 個項目。`,
+    `${images}共收錄${totals} 個項目。`,
     "",
-    "這是星塵檔案的道具索引，不是程式。v1.3.0 以上的星塵檔案會自動發現它，按「更新索引」就會套用，不必重新下載程式。",
+    "這是星塵檔案的道具索引與頭像，不是程式。v1.3.0 以上的星塵檔案會自動發現它，按「更新索引」就會套用，不必重新下載程式；頭像從 v1.5.0 開始支援。",
     "",
-    `資料來自 HoYo.Gacha（SHA-1 \`${index.source.sha1}\`）。`,
+    `資料來自 HoYo.Gacha（SHA-1 \`${index.source.sha1}\`）。每張頭像的來源記在 \`local/metadata/item-images.json\`，圖片的權利屬於 HoYoverse。`,
   );
   return `${lines.join("\n")}\n`;
 }
@@ -225,27 +227,19 @@ async function download(url) {
   }
 }
 
-async function main() {
-  const before = JSON.parse(await readFile(INDEX_PATH, "utf8"));
-  if (process.argv.includes("--notes")) {
-    process.stdout.write(describeIndex(before));
-    return;
-  }
-
+/** The index as it should be now, and what changed. Nothing if a person has to decide. */
+async function findUpdate(before) {
   const { Latest: sha1 } = JSON.parse(await download(SOURCE_URL));
   if (!/^[0-9a-f]{40}$/.test(sha1)) throw new Error("來源的版本清單格式不正確");
-  if (sha1 === before.source.sha1) {
-    console.log(`道具索引 ${before.version} 已是最新`);
-    return;
-  }
+  if (sha1 === before.source.sha1) return { index: before };
   const bytes = await download(new URL(`${sha1}.json`, SOURCE_URL));
   if (createHash("sha1").update(bytes).digest("hex") !== sha1) throw new Error("下載的資料與核對碼不符");
 
-  const after = buildIndex(JSON.parse(bytes), { version: nextVersion(before.version), sha1 });
+  const after = buildIndex(JSON.parse(bytes), { version: before.version, sha1 });
   const content = ({ games, genshinNames }) => JSON.stringify([games, genshinNames]);
   if (content(before) === content(after)) {
-    console.log(`來源有新版本，但三款遊戲的道具沒有變動；道具索引維持 ${before.version}`);
-    return;
+    console.log("來源有新版本，但三款遊戲的道具沒有變動");
+    return { index: before };
   }
 
   const dictionary = await download(DICTIONARY_URL).then(JSON.parse).catch((error) => {
@@ -256,16 +250,38 @@ async function main() {
   if (problems.length) {
     console.error(`有 ${problems.length} 處變動需要人工確認：\n- ${problems.join("\n- ")}`);
     if (!process.argv.includes("--accept")) {
-      console.error("確認沒有問題後，加上 --accept 再執行一次；在 GitHub 上則是手動執行「更新道具索引」並勾選確認。");
+      console.error("確認沒有問題後，加上 --accept 再執行一次；在 GitHub 上則是手動執行「更新道具索引與頭像」並勾選確認。");
       process.exitCode = 1;
-      return;
+      return null;
     }
   }
+  return { index: after, changes: compareIndexes(before, after) };
+}
 
+async function main() {
+  const before = JSON.parse(await readFile(INDEX_PATH, "utf8"));
+  if (process.argv.includes("--notes")) {
+    process.stdout.write(describeIndex(before));
+    return;
+  }
+
+  const update = await findUpdate(before);
+  if (!update) return;
+  const images = await readImages();
+  const imageChanges = await updateImages(update.index, images);
+  const imagesChanged = Object.values(imageChanges).some((list) => list.length > 0);
+  if (!update.changes && !imagesChanged) {
+    console.log(`道具索引 ${before.version} 已是最新`);
+    return;
+  }
+
+  // Both files carry one version, so a program that has the index has its pictures.
+  const index = { ...update.index, version: nextVersion(before.version) };
   await mkdir(dirname(NOTES_PATH), { recursive: true });
-  await writeFile(INDEX_PATH, formatIndex(after));
-  await writeFile(NOTES_PATH, describeIndex(after, compareIndexes(before, after)));
-  console.log(`道具索引 ${before.version} → ${after.version}`);
+  await writeFile(INDEX_PATH, formatIndex(index));
+  if (imagesChanged) await writeImages(index, images);
+  await writeFile(NOTES_PATH, describeIndex(index, update.changes, describeImages(imageChanges)));
+  console.log(`道具索引 ${before.version} → ${index.version}`);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await main();

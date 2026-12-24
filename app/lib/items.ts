@@ -12,9 +12,11 @@ export interface ItemIndex {
 }
 
 const labels = new Map<string, ItemLabel>();
+let indexVersion = "";
 
 /** The service holds the index, because it can be newer than this page. */
-export function setItemIndex({ games }: ItemIndex): void {
+export function setItemIndex({ version, games }: ItemIndex): void {
+  indexVersion = version;
   labels.clear();
   for (const [game, groups] of Object.entries(games)) {
     for (const { type, items } of groups) {
@@ -30,4 +32,10 @@ export function setItemIndex({ games }: ItemIndex): void {
  */
 export function getItemLabel(record: PullRecord): ItemLabel {
   return labels.get(`${record.game}:${record.itemId}`) ?? { name: record.name, type: record.itemType };
+}
+
+/** The pictures come with the index, so its version tells the browser when to ask again. */
+export function getItemImageUrl(record: PullRecord): string | null {
+  if (!labels.has(`${record.game}:${record.itemId}`)) return null;
+  return `/item-images/${record.game}/${record.itemId}?v=${indexVersion}`;
 }

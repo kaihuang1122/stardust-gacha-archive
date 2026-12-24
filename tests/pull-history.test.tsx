@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import PullHistory from "../app/components/PullHistory";
+import { setItemIndex } from "../app/lib/items";
 import { getPityEvents, getPoolSummaries } from "../app/lib/stats";
 import type { PullRecord } from "../app/lib/types";
 
@@ -92,6 +93,18 @@ test("keeps a long history short until asked", () => {
   assert.equal(more.bars.length, 21);
   assert.match(more.bars[1], /^金 21｜/);
   assert.match(more.text, /顯示全部 21 次/);
+});
+
+test("shows the picture of every item that the index knows", () => {
+  setItemIndex({ version: "2026.12.24", games: { hk4e: [{ type: "角色", items: [["10000089", 5, "芙寧娜"]] }], hkrpg: [], nap: [] } });
+  const records = pulls(GENSHIN, "301", "2025-01-01", [2, 3], 0);
+  const [, newest] = records.filter(({ rank }) => rank === 5);
+  newest.itemId = "10000089";
+  const { html } = render(records);
+  assert.deepEqual(html.match(/<img src="[^"]*"/g), ['<img src="/item-images/hk4e/10000089?v=2026.12.24"']);
+  assert.match(html, /item-image--high" aria-hidden="true"><img [^>]*><\/span><strong>芙寧娜/);
+  assert.match(html, /item-image--high" aria-hidden="true">✦<\/span><strong>金 1/);
+  assert.match(html, /aria-hidden="true">\?<\/span><strong>目前已墊/);
 });
 
 test("says what will appear while there are no records", () => {

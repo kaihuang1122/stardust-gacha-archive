@@ -59,6 +59,7 @@ $requiredRuntime = @(
     "WebView2-LICENSE.txt",
     "local\StarDustArchive.ps1",
     "local\metadata\item-index.json",
+    "local\metadata\item-images.zip",
     "local\metadata\HoYo.Gacha-LICENSE-MIT.txt",
     "THIRD-PARTY-NOTICES.md",
     "release\app\index.html"

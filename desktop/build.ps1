@@ -130,6 +130,7 @@ $artifacts = @(
     (Join-Path $binRoot "WebView2Loader.dll"),
     (Join-Path $localOutput "StarDustArchive.ps1"),
     (Join-Path $localOutput "metadata\item-index.json"),
+    (Join-Path $localOutput "metadata\item-images.zip"),
     (Join-Path $localOutput "metadata\HoYo.Gacha-LICENSE-MIT.txt"),
     (Join-Path $binRoot "THIRD-PARTY-NOTICES.md"),
     (Join-Path $staticOutput "index.html")

@@ -1,8 +1,9 @@
-# Looks for new characters and weapons, and publishes them as a release of their
-# own: data-<date>. Installed programs find it without a new program version.
+# Looks for new characters and weapons and their pictures, and publishes them as a
+# release of their own: data-<date>. Installed programs find it without a new
+# program version. A picture that a better source has by now makes a release too.
 # When a check in build/update-item-index.mjs objects, the run fails and GitHub
 # tells the owner. If the listed changes are right, start it by hand and accept.
-name: 更新道具索引
+name: 更新道具索引與頭像
 
 on:
   schedule:
@@ -31,19 +32,21 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: 尋找新的角色與武器
+      - name: 尋找新的角色、武器與頭像
         run: node build/update-item-index.mjs ${{ inputs.accept && '--accept' || '' }}
 
       - name: 測試並提交新的索引
         run: |
+          # New pictures change the index as well: its version covers both.
           if git diff --quiet -- local/metadata/item-index.json; then exit 0; fi
+          node --test tests/item-index.test.mjs tests/item-images.test.mjs
           for test in item-id update; do
             powershell -NoProfile -ExecutionPolicy Bypass -File "tests/$test-regression.ps1"
           done
           version=$(node -p 'require("./local/metadata/item-index.json").version')
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -m "chore: 更新道具索引 (data-$version)" -- local/metadata/item-index.json
+          git commit -m "chore: 更新道具索引與頭像 (data-$version)" -- local/metadata/item-index.json local/metadata/item-images.json local/metadata/item-images.zip
           git push
 
       # Runs every time: it also publishes the first index, and one whose release
@@ -59,6 +62,6 @@ jobs:
             mkdir -p work
             node build/update-item-index.mjs --notes > work/item-index-notes.md
           fi
-          gh release create "data-$version" local/metadata/item-index.json \
-            --title "道具索引 $version" --notes-file work/item-index-notes.md \
+          gh release create "data-$version" local/metadata/item-index.json local/metadata/item-images.zip \
+            --title "道具索引與頭像 $version" --notes-file work/item-index-notes.md \
             --target "$(git rev-parse HEAD)" --latest=false

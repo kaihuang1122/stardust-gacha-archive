@@ -9,6 +9,8 @@ const eslintConfig = defineConfig([
     rules: {
       // These addresses belong to the local service, which answers with a file.
       "@next/next/no-location-assign-relative-destination": "off",
+      // So do the pictures. There is no server that could resize them.
+      "@next/next/no-img-element": "off",
     },
   },
   // Override default ignores of eslint-config-next.

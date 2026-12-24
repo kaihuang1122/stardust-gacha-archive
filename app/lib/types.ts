@@ -149,6 +149,11 @@ export function isMidRarity(record: PullRecord): boolean {
   return record.game === "nap" ? record.rank === 3 : record.rank === 4;
 }
 
+export function getRarityLevel(record: PullRecord): "high" | "mid" | "base" {
+  if (isHighRarity(record)) return "high";
+  return isMidRarity(record) ? "mid" : "base";
+}
+
 export function getRarityLabel(record: PullRecord): string {
   if (!record.rank) return "—";
   if (record.game === "nap") {

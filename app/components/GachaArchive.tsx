@@ -39,6 +39,7 @@ import {
 import {
   GAME_META,
   getRarityLabel,
+  getRarityLevel,
   getRecordPoolLabel,
   isHighRarity,
   isMidRarity,
@@ -58,6 +59,7 @@ import {
   toUigf,
 } from "../lib/uigf";
 import { scopeArchiveForUigf } from "../lib/export-scope";
+import ItemImage from "./ItemImage";
 import PullHistory from "./PullHistory";
 import "./gacha-archive.css";
 
@@ -644,7 +646,11 @@ export default function GachaArchive() {
       setIndexVersion(await loadItemIndex());
       setArchive(await fetchServiceArchive("index_refresh"));
       setUpdates((current) => current && { ...current, itemIndex: null });
-      let summary = json.added > 0 ? `，新增 ${json.added} 個項目` : "";
+      const news = [
+        json.added > 0 && `${json.added} 個項目`,
+        json.images > 0 && `${json.images} 張頭像`,
+      ].filter(Boolean).join("、");
+      let summary = news && `，新增 ${news}`;
       if (json.unresolved > 0) {
         summary += `。仍有 ${json.unresolved} 筆找不到編號，新道具通常過幾天才會收錄`;
       }
@@ -966,7 +972,7 @@ export default function GachaArchive() {
           <div>
             <strong>有新的道具索引（{updates.itemIndex.version}）</strong>
             <p>
-              收錄了新的角色與武器，不必重新下載程式。
+              收錄了新的角色、武器或頭像，不必重新下載程式。
               {missingItemIds > 0 && `目前有 ${missingItemIds} 筆原神記錄缺少道具編號，更新後多半就會補上。`}
             </p>
           </div>
@@ -1121,7 +1127,10 @@ export default function GachaArchive() {
           <div className="gold-list">
             {pityEvents.slice(0, 4).map(({ record, pity }) => (
               <div className="gold-row" key={`${record.game}:${record.uid}:${record.id}`}>
-                <GameMark game={record.game} />
+                <span className="gold-image">
+                  <ItemImage record={record} />
+                  <GameMark game={record.game} small />
+                </span>
                 <div>
                   <strong>{getItemLabel(record).name}</strong>
                   <span>{getRecordPoolLabel(record)} · UID {showUid(record.uid)} · {record.time.slice(0, 10)}</span>
@@ -1459,8 +1468,13 @@ function RecordRow({ record, uid }: { record: PullRecord; uid: string }) {
     <tr>
       <td><GameMark game={record.game} small /><span className="mobile-game-name">{GAME_META[record.game].name}</span></td>
       <td><time>{record.time.slice(0, 10)}<small>{record.time.slice(11, 16)}</small></time></td>
-      <td><strong>{item.name}</strong><small>{item.type}</small></td>
-      <td><span className={`rarity rarity--${isHighRarity(record) ? "high" : isMidRarity(record) ? "mid" : "base"}`}>{getRarityLabel(record)}</span></td>
+      <td>
+        <div className="record-item">
+          <ItemImage record={record} />
+          <div><strong>{item.name}</strong><small>{item.type}</small></div>
+        </div>
+      </td>
+      <td><span className={`rarity rarity--${getRarityLevel(record)}`}>{getRarityLabel(record)}</span></td>
       <td>{getRecordPoolLabel(record)}</td>
       <td><code>{uid}</code></td>
     </tr>

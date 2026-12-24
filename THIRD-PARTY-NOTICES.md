@@ -16,6 +16,16 @@ The selected MIT license text is included at `local/metadata/HoYo.Gacha-LICENSE-
 
 `app/assets/hk4e.png`, `app/assets/hkrpg.png` and `app/assets/nap.png` are the official icons of Genshin Impact, Honkai: Star Rail and Zenless Zone Zero, taken unchanged from HoYoPlay, the official launcher. They only show which game a record belongs to. They are copyright and trademarks of miHoYo/HoYoverse and are not covered by the license of this project.
 
+## Item pictures
+
+`local/metadata/item-images.zip` holds one small picture for each character, weapon, light cone, W-engine and Bangboo, and so do the `data-…` releases that the program downloads. They only show which item a record is about. All of them are artwork from the games: copyright of miHoYo/HoYoverse, and not covered by the license of this project. `local/metadata/item-images.json` lists the source that each picture was taken from:
+
+- A: HoYo.Gacha, https://github.com/lgou2w/HoYo.Gacha
+- B: Project Yatta, https://gi.yatta.moe and https://sr.yatta.moe
+- C: the official character planning tools of HoYoLAB, https://act.hoyolab.com
+- D: the official HoYoWiki, https://wiki.hoyolab.com
+- E: Enka.Network, https://enka.network
+
 ## UIGF-API
 
 Before an index is published, `build/update-item-index.mjs` compares its Genshin Impact IDs with the UIGF-API dictionary at `https://api.uigf.org/dict/genshin/all.json`. The dictionary itself is not part of this package, and the program does not download it.

@@ -3,7 +3,8 @@
 [CmdletBinding()]
 param()
 
-# Looks for releases and installs an item index with a stand-in for GitHub.
+# Looks for releases and installs an item index and its pictures with a stand-in
+# for GitHub.
 
 . (Join-Path $PSScriptRoot "service-fixture.ps1")
 $fixtureRoot = New-ServiceFixture -Name "update"
@@ -12,14 +13,16 @@ $fixtureRoot = New-ServiceFixture -Name "update"
 
 $script:Requests = New-Object System.Collections.ArrayList
 $script:Answer = $null
+$script:ImageAnswer = $null
 
 function New-PrivateHttpClient {
-    param([switch]$Release)
+    param([switch]$Release, [int]$TimeoutSeconds = 0)
     Assert-True ([bool]$Release) "GitHub was asked with the client for the official servers."
     $client = New-Object psobject
     $client | Add-Member -MemberType ScriptMethod -Name GetAsync -Value {
         param($Url)
         [void]$script:Requests.Add([string]$Url)
+        if (([string]$Url).EndsWith("/item-images.zip")) { return $script:ImageAnswer }
         return $script:Answer
     }
     $client | Add-Member -MemberType ScriptMethod -Name Dispose -Value { }
@@ -38,14 +41,51 @@ function Set-Answer {
     $script:Answer = [Threading.Tasks.Task]::FromResult([Net.Http.HttpResponseMessage](New-HttpAnswer -Text $Text -Status $Status))
 }
 
+function Set-ImageAnswer {
+    param([byte[]]$Bytes, [int]$Status = 200)
+    $message = New-HttpAnswer -Status $Status
+    $message.Content = New-Object Net.Http.ByteArrayContent -ArgumentList (,$Bytes)
+    $script:ImageAnswer = [Threading.Tasks.Task]::FromResult([Net.Http.HttpResponseMessage]$message)
+}
+
 function New-Release {
-    param([string]$Tag, [string]$Digest = "", [string]$Asset = "item-index.json", [switch]$Draft, [switch]$Prerelease)
+    param([string]$Tag, [string]$Digest = "", [string]$Asset = "item-index.json", [string]$ImageDigest = "", [switch]$Draft, [switch]$Prerelease)
     return [ordered]@{
         tag_name = $Tag
         draft = [bool]$Draft
         prerelease = [bool]$Prerelease
-        assets = @(if ($Digest) { [ordered]@{ name = $Asset; digest = $Digest } })
+        assets = @(
+            if ($Digest) { [ordered]@{ name = $Asset; digest = $Digest } }
+            if ($ImageDigest) { [ordered]@{ name = "item-images.zip"; digest = $ImageDigest } }
+        )
     }
+}
+
+function New-ImagePack {
+    param([hashtable]$Pictures = @{}, [switch]$Empty)
+
+    $stream = New-Object IO.MemoryStream
+    $bundled = [IO.File]::ReadAllBytes($script:ItemImagePath)
+    if (-not $Empty) { $stream.Write($bundled, 0, $bundled.Length) }
+    $mode = if ($Empty) { [IO.Compression.ZipArchiveMode]::Create } else { [IO.Compression.ZipArchiveMode]::Update }
+    $archive = New-Object IO.Compression.ZipArchive -ArgumentList $stream, $mode, $true
+    foreach ($name in $Pictures.Keys) {
+        if (-not $Empty) { $old = $archive.GetEntry($name); if ($null -ne $old) { $old.Delete() } }
+        $content = [Text.Encoding]::ASCII.GetBytes($Pictures[$name])
+        $target = $archive.CreateEntry($name).Open()
+        $target.Write($content, 0, $content.Length)
+        $target.Dispose()
+    }
+    $archive.Dispose()
+    return ,$stream.ToArray()
+}
+
+function Get-Picture {
+    param([string]$Key)
+    $entry = (Get-ItemImages)[$Key]
+    if ($null -eq $entry) { return "none" }
+    $reader = New-Object IO.StreamReader -ArgumentList $entry.Open(), ([Text.Encoding]::ASCII)
+    try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
 }
 
 function Invoke-Check {
@@ -68,8 +108,9 @@ function New-IndexText {
 }
 
 function Get-Digest {
-    param([string]$Text)
-    return "sha256:$((Get-Sha256 -Bytes $script:Utf8NoBom.GetBytes($Text)).ToLowerInvariant())"
+    param($Content)
+    $bytes = if ($Content -is [string]) { $script:Utf8NoBom.GetBytes($Content) } else { [byte[]]$Content }
+    return "sha256:$((Get-Sha256 -Bytes $bytes).ToLowerInvariant())"
 }
 
 try {
@@ -196,8 +237,72 @@ try {
         $script:ItemIndex = $null
         Assert-Equal (Get-ItemIndex).Version $bundled.Version "A damaged or old index was used."
     }
+
+    # --- Pictures -------------------------------------------------------------
+    Remove-Item -LiteralPath $script:ItemIndexUpdatePath -Force
+    $script:ItemIndex = $null
+    $script:ItemImages = $null
+    $bundledCount = (Get-ItemImages).Count
+    Assert-True ($bundledCount -gt 800) "The package holds only $bundledCount pictures."
+    Assert-True ((Get-Picture "hk4e|10000089") -match '^.{4}ftypavif') "A bundled picture could not be read."
+    Assert-Equal (Get-Picture "hk4e|99999999") "none" "An unknown item has a picture."
+
+    $index = New-IndexText -Version "2099.2.1"
+    $pack = New-ImagePack -Pictures @{ "hk4e/99999999.webp" = "new picture"; "hk4e/10000089.avif" = "better picture" }
+    $few = New-ImagePack -Empty -Pictures @{ "hk4e/10000089.avif" = "only one" }
+    $noZip = [Text.Encoding]::ASCII.GetBytes("no zip file")
+
+    # Without good pictures the index does not change either, so that the same
+    # update can be tried again.
+    foreach ($case in @(
+        @("a failed download", $pack, 503, (Get-Digest $pack)),
+        @("changed pictures", $noZip, 200, (Get-Digest $pack)),
+        @("something else than a ZIP file", $noZip, 200, (Get-Digest $noZip)),
+        @("a nearly empty pack", $few, 200, (Get-Digest $few))
+    )) {
+        [void](Invoke-Check -Releases @((New-Release -Tag "data-2099.2.1" -Digest (Get-Digest $index) -ImageDigest $case[3])))
+        Set-Answer -Text $index
+        Set-ImageAnswer -Bytes $case[1] -Status $case[2]
+        [void](Assert-PublicError -Code "item_index_update_failed" -Message "Accepted: $($case[0])." -Action { Update-ItemIndex })
+        Assert-Equal @(Get-ChildItem -LiteralPath $script:DataRoot -Filter "item-*").Count 0 "Left on the disk: $($case[0])."
+        Assert-Equal "$((Get-ItemIndex).Version)/$((Get-ItemImages).Count)" "$($bundled.Version)/$bundledCount" "Something changed after $($case[0])."
+    }
+
+    [void](Invoke-Check -Releases @((New-Release -Tag "data-2099.2.1" -Digest (Get-Digest $index) -ImageDigest (Get-Digest $pack))))
+    Set-Answer -Text $index
+    Set-ImageAnswer -Bytes $pack
+    $update = Update-ItemIndex
+    Assert-Equal $script:Requests[$script:Requests.Count - 1] "https://github.com/$($script:ReleaseRepository)/releases/download/data-2099.2.1/item-images.zip" "The pictures were read from the wrong address."
+    Assert-Equal "$($update.version)/$($update.images)" "2099.2.1/1" "The new picture was not counted."
+    Assert-Equal "$(Get-Picture "hk4e|99999999")/$(Get-Picture "hk4e|10000089")" "new picture/better picture" "The new pictures are not in use."
+    Assert-Equal @(Get-ChildItem -LiteralPath $script:DataRoot -Filter "item-*").Count 2 "Temporary files were left behind."
+    $script:ItemImages = $null
+    Assert-Equal (Get-Picture "hk4e|99999999") "new picture" "The pictures were lost with a restart."
+
+    # A release that has no pictures of its own keeps the ones in use.
+    $index = New-IndexText -Version "2099.2.2"
+    [void](Invoke-Check -Releases @((New-Release -Tag "data-2099.2.2" -Digest (Get-Digest $index))))
+    Set-Answer -Text $index
+    Assert-Equal "$((Update-ItemIndex).images)/$(Get-Picture "hk4e|99999999")" "0/new picture" "An index without pictures removed the ones in use."
+
+    # Damaged pictures are replaced by those of the package, or simply left out.
+    [IO.File]::WriteAllText($script:ItemImageUpdatePath, "damaged")
+    $script:ItemImages = $null
+    Assert-Equal "$((Get-ItemImages).Count)/$(Get-Picture "hk4e|99999999")" "$bundledCount/none" "Damaged pictures were used."
+    Move-Item -LiteralPath $script:ItemImagePath -Destination "$($script:ItemImagePath).away"
+    $script:ItemImages = $null
+    Assert-Equal (Get-ItemImages).Count 0 "Missing pictures were not accepted."
+    Move-Item -LiteralPath "$($script:ItemImagePath).away" -Destination $script:ItemImagePath
+
+    # A newer program brings newer pictures, so the download is not kept.
+    [IO.File]::WriteAllBytes($script:ItemImageUpdatePath, $pack)
+    [IO.File]::WriteAllText($script:ItemIndexUpdatePath, (New-IndexText -Version "2020.1.1"))
+    $script:ItemIndex = $null
+    $script:ItemImages = $null
+    Assert-Equal (Get-Picture "hk4e|99999999") "none" "Pictures of an old download were used."
+    Assert-True (-not (Test-Path -LiteralPath $script:ItemImageUpdatePath)) "Pictures that are no longer in use were kept."
 } finally {
     Remove-ServiceFixture -Path $fixtureRoot
 }
 
-Write-Output "update regression: background check, newest release, failures, checksum and content of an index, repaired records, restart, and damaged files passed"
+Write-Output "update regression: background check, newest release, failures, checksum and content of an index and its pictures, repaired records, restart, and damaged files passed"

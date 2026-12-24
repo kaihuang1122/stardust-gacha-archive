@@ -3,6 +3,7 @@ import { getAccountKey } from "../lib/accounts";
 import { getItemLabel } from "../lib/items";
 import { getAveragePity, getPoolId, type PityEvent, type PoolSummary } from "../lib/stats";
 import { GAME_META, getRecordPoolLabel } from "../lib/types";
+import ItemImage from "./ItemImage";
 
 const HISTORY_PREVIEW_COUNT = 20;
 
@@ -94,6 +95,7 @@ export default function PullHistory({
           </div>
           <ol className="history-list">
             <li className="history-row history-row--current">
+              <span className="item-image" aria-hidden="true">?</span>
               <strong>目前已墊</strong>
               <PullBar pulls={pool.current} cap={pool.cap} atLeast={!golds.length} />
             </li>
@@ -105,6 +107,7 @@ export default function PullHistory({
                   ? `${getRecordPoolLabel(record)} · ${record.time}`
                   : "更早的記錄不在檔案裡，實際抽數可能更多"}
               >
+                <ItemImage record={record} />
                 <strong>{getItemLabel(record).name}</strong>
                 <PullBar pulls={pity} cap={pool.cap} atLeast={!complete} />
                 <time>{record.time.slice(0, 10)}</time>

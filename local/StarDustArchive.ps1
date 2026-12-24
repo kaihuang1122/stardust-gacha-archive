@@ -9,7 +9,7 @@ Set-StrictMode -Version 2.0
 $ErrorActionPreference = "Stop"
 
 $script:ServiceName = "StarDustArchive"
-$script:ServiceVersion = "1.4.1"
+$script:ServiceVersion = "1.5.0"
 $script:UigfVersion = "v4.2"
 $script:BindAddress = "127.0.0.1"
 $script:Port = 27183
@@ -32,6 +32,8 @@ $script:PreviousArchivePath = [IO.Path]::GetFullPath((Join-Path $script:DataRoot
 $script:ArchiveSealPath = [IO.Path]::GetFullPath((Join-Path $script:DataRoot "archive.seal"))
 $script:ItemIndexPath = [IO.Path]::GetFullPath((Join-Path $script:ScriptRoot "metadata\item-index.json"))
 $script:ItemIndexUpdatePath = [IO.Path]::GetFullPath((Join-Path $script:DataRoot "item-index.json"))
+$script:ItemImagePath = [IO.Path]::GetFullPath((Join-Path $script:ScriptRoot "metadata\item-images.zip"))
+$script:ItemImageUpdatePath = [IO.Path]::GetFullPath((Join-Path $script:DataRoot "item-images.zip"))
 # The program is released there as v1.2.3 and the item index as data-2026.12.24.
 $script:ReleaseRepository = "kaihuang1122/stardust-gacha-archive"
 $script:LogRoot = [IO.Path]::GetFullPath((Join-Path $script:DataRoot "logs"))
@@ -46,6 +48,7 @@ $script:LastErrorCode = ""
 $script:LastDiagnosticId = ""
 $script:SessionId = [Guid]::NewGuid().ToString("N").Substring(0, 12)
 $script:ItemIndex = $null
+$script:ItemImages = $null
 $script:GenshinItemMap = $null
 $script:ItemDetails = $null
 $script:ReleaseRequest = $null
@@ -362,6 +365,47 @@ function Get-ItemIndex {
     return $script:ItemIndex
 }
 
+function Read-ItemImageFile {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    # The pictures stay in memory, so an update can replace the file at any time.
+    [void][Reflection.Assembly]::LoadWithPartialName("System.IO.Compression")
+    $stream = New-Object IO.MemoryStream -ArgumentList (,[IO.File]::ReadAllBytes($Path))
+    $archive = New-Object IO.Compression.ZipArchive -ArgumentList $stream
+    $images = @{}
+    foreach ($entry in $archive.Entries) {
+        $name = [regex]::Match($entry.FullName, '^(hk4e|hkrpg|nap)/(\d{4,8})\.(?:avif|png|webp)$')
+        if ($name.Success) { $images["$($name.Groups[1].Value)|$($name.Groups[2].Value)"] = $entry }
+    }
+    if ($images.Count -lt 500) { throw "The item pictures are incomplete." }
+    return $images
+}
+
+function Get-ItemImages {
+    if ($null -ne $script:ItemImages) { return $script:ItemImages }
+
+    # Downloaded pictures came with a downloaded index and count as long as it does.
+    $paths = @($script:ItemImagePath)
+    if ((Get-ItemIndex).Path -eq $script:ItemIndexUpdatePath) {
+        $paths = @($script:ItemImageUpdatePath, $script:ItemImagePath)
+    } elseif (Test-Path -LiteralPath $script:ItemImageUpdatePath -PathType Leaf) {
+        Remove-Item -LiteralPath $script:ItemImageUpdatePath -Force -ErrorAction SilentlyContinue
+    }
+    $images = @{}
+    foreach ($path in $paths) {
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+        try {
+            $images = Read-ItemImageFile -Path $path
+            break
+        } catch {
+            # The page does without pictures; nothing else depends on them.
+            Write-InternalErrorLog -ErrorRecord $_ -Operation "item_images"
+        }
+    }
+    $script:ItemImages = $images
+    return $script:ItemImages
+}
+
 function ConvertTo-GenshinItemMap {
     param([Parameter(Mandatory = $true)]$Document)
 
@@ -528,10 +572,16 @@ function Complete-ReleaseCheck {
         $check.ItemIndex = $null
         $data = Find-NewestRelease -Releases $releases -TagPattern '^data-(\d{4}\.\d{1,2}\.\d{1,2}(?:\.\d{1,4})?)$'
         if ($null -ne $data) {
+            $digests = @{}
             foreach ($asset in $data.Assets) {
                 $digest = [regex]::Match([string]$asset.digest, '^sha256:([0-9a-f]{64})$')
-                if (([string]$asset.name -ceq "item-index.json") -and $digest.Success) {
-                    $check.ItemIndex = [pscustomobject]@{ Version = $data.Version; Sha256 = $digest.Groups[1].Value }
+                if ($digest.Success) { $digests[[string]$asset.name] = $digest.Groups[1].Value }
+            }
+            if ($digests.ContainsKey("item-index.json")) {
+                $check.ItemIndex = [pscustomobject]@{
+                    Version = $data.Version
+                    Sha256 = $digests["item-index.json"]
+                    ImagesSha256 = [string]$digests["item-images.zip"]
                 }
             }
         }
@@ -576,6 +626,21 @@ function Get-UpdateStatus {
     }
 }
 
+function Get-ReleaseFile {
+    param(
+        [Parameter(Mandatory = $true)]$Client,
+        [Parameter(Mandatory = $true)][string]$Version,
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$Sha256
+    )
+
+    $response = Wait-HttpTask -Task $Client.GetAsync("https://github.com/$($script:ReleaseRepository)/releases/download/data-$Version/$Name")
+    if ([int]$response.StatusCode -ne 200) { throw "Unexpected status $([int]$response.StatusCode)." }
+    $bytes = $response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+    if ((Get-Sha256 -Bytes $bytes) -ne $Sha256) { throw "$Name does not match its checksum." }
+    return ,$bytes
+}
+
 function Update-ItemIndex {
     param([string]$DiagnosticId = "")
 
@@ -583,33 +648,43 @@ function Update-ItemIndex {
     if ($null -eq $available) {
         Throw-PublicError -Status 409 -Code "item_index_current" -Message "目前沒有更新的道具索引，請先檢查更新。"
     }
+    $release = $script:ReleaseCheck.ItemIndex
     $before = (ConvertTo-ItemDetails -Document (Get-ItemIndex).Document).Count
+    $imagesBefore = (Get-ItemImages).Count
+    $imagesAdded = 0
     $temporaryPath = "$($script:ItemIndexUpdatePath).tmp"
-    $client = New-PrivateHttpClient -Release
+    $temporaryImagePath = "$($script:ItemImageUpdatePath).tmp"
+    # The pictures are a few megabytes, which takes a while on a slow connection.
+    $client = New-PrivateHttpClient -Release -TimeoutSeconds 120
     try {
-        $response = Wait-HttpTask -Task $client.GetAsync("https://github.com/$($script:ReleaseRepository)/releases/download/data-$($available.version)/item-index.json")
-        if ([int]$response.StatusCode -ne 200) { throw "Unexpected status $([int]$response.StatusCode)." }
-        $bytes = $response.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
-        if ((Get-Sha256 -Bytes $bytes) -ne $script:ReleaseCheck.ItemIndex.Sha256) { throw "The download does not match its checksum." }
-
-        # Read the file exactly as the next start will, before it replaces anything.
+        # Read the files exactly as the next start will, before they replace anything.
         [void][IO.Directory]::CreateDirectory($script:DataRoot)
-        [IO.File]::WriteAllBytes($temporaryPath, $bytes)
+        [IO.File]::WriteAllBytes($temporaryPath, (Get-ReleaseFile -Client $client -Version $available.version -Name "item-index.json" -Sha256 $release.Sha256))
         $index = Read-ItemIndexFile -Path $temporaryPath
         if ($index.Version -ne $available.version) { throw "The download holds another version." }
         [void](ConvertTo-GenshinItemMap -Document $index.Document)
         $added = (ConvertTo-ItemDetails -Document $index.Document).Count - $before
+        if ($release.ImagesSha256) {
+            [IO.File]::WriteAllBytes($temporaryImagePath, (Get-ReleaseFile -Client $client -Version $available.version -Name "item-images.zip" -Sha256 $release.ImagesSha256))
+            $imagesAdded = (Read-ItemImageFile -Path $temporaryImagePath).Count - $imagesBefore
+            Move-Item -LiteralPath $temporaryImagePath -Destination $script:ItemImageUpdatePath -Force
+        }
+        # The index comes last. Without it the pictures are ignored, so an update
+        # that stops here changes nothing and can simply be repeated.
         Move-Item -LiteralPath $temporaryPath -Destination $script:ItemIndexUpdatePath -Force
     } catch {
         Write-InternalErrorLog -ErrorRecord $_ -Operation "item_index_download" -DiagnosticId $DiagnosticId
         Throw-PublicError -Status 502 -Code "item_index_update_failed" -Message "無法更新道具索引，請檢查網路後再試。原有索引沒有變動。"
     } finally {
         $client.Dispose()
-        if (Test-Path -LiteralPath $temporaryPath -PathType Leaf) { Remove-Item -LiteralPath $temporaryPath -Force }
+        foreach ($path in @($temporaryPath, $temporaryImagePath)) {
+            if (Test-Path -LiteralPath $path -PathType Leaf) { Remove-Item -LiteralPath $path -Force }
+        }
     }
 
     # Read everything again, so stored records that lacked an id get it right away.
     $script:ItemIndex = $null
+    $script:ItemImages = $null
     $script:GenshinItemMap = $null
     $script:ItemDetails = $null
     $script:ArchiveCache = $null
@@ -623,12 +698,14 @@ function Update-ItemIndex {
     Write-RunLog -Level Info -Event "item_index.updated" -DiagnosticId $DiagnosticId -Details ([ordered]@{
         version = $available.version
         added = $added
+        images = $imagesAdded
         unresolved = $unresolved
     })
     return [pscustomobject][ordered]@{
         ok = $true
         version = $available.version
         added = $added
+        images = $imagesAdded
         unresolved = $unresolved
     }
 }
@@ -1822,6 +1899,7 @@ function Get-MimeType {
         ".jpg" { return "image/jpeg" }
         ".jpeg" { return "image/jpeg" }
         ".webp" { return "image/webp" }
+        ".avif" { return "image/avif" }
         ".ico" { return "image/x-icon" }
         ".woff" { return "font/woff" }
         ".woff2" { return "font/woff2" }
@@ -1895,6 +1973,36 @@ function Write-StaticFile {
             } finally {
                 $stream.Dispose()
             }
+        }
+        $Context.Stream.Flush()
+    } finally {
+        Close-HttpContext -Context $Context
+    }
+}
+
+function Write-ItemImage {
+    param(
+        [Parameter(Mandatory = $true)]$Context,
+        [Parameter(Mandatory = $true)][string]$Key
+    )
+
+    # The page asks for dozens of these at a time, so unlike the API they leave no
+    # trace in the log, not even when an item has no picture.
+    $entry = (Get-ItemImages)[$Key]
+    $content = New-Object IO.MemoryStream
+    if ($null -ne $entry) {
+        $stream = $entry.Open()
+        try { $stream.CopyTo($content) } finally { $stream.Dispose() }
+    }
+    try {
+        if ($null -eq $entry) {
+            Write-HttpResponseHead -Context $Context -Status 404 -ContentType "text/plain" -ContentLength 0
+        } else {
+            # The address holds the version of the index, so what it leads to never changes.
+            Write-HttpResponseHead -Context $Context -Status 200 -ContentType (Get-MimeType -Path $entry.FullName) -ContentLength $content.Length -ExtraHeaders @{
+                "Cache-Control" = "private, max-age=31536000, immutable"
+            }
+            if ($Context.Request.HttpMethod -ne "HEAD") { $content.WriteTo($Context.Stream) }
         }
         $Context.Stream.Flush()
     } finally {
@@ -2352,7 +2460,10 @@ function Get-GachaPools {
 }
 
 function New-PrivateHttpClient {
-    param([switch]$Release)
+    param(
+        [switch]$Release,
+        [int]$TimeoutSeconds = 0
+    )
 
     # A gacha link is a secret, so it goes straight to the official server and
     # nowhere else. Downloading a release sends nothing about the player: that
@@ -2365,8 +2476,8 @@ function New-PrivateHttpClient {
     $handler.AutomaticDecompression = [Net.DecompressionMethods]::GZip -bor [Net.DecompressionMethods]::Deflate
     $client = New-Object Net.Http.HttpClient -ArgumentList $handler, $true
     # The official page itself waits 40 seconds: banner launches are that slow.
-    $client.Timeout = [TimeSpan]::FromSeconds($(if ($Release) { 20 } else { 45 }))
-    $client.MaxResponseContentBufferSize = 4MB
+    $client.Timeout = [TimeSpan]::FromSeconds($(if ($TimeoutSeconds -gt 0) { $TimeoutSeconds } elseif ($Release) { 20 } else { 45 }))
+    $client.MaxResponseContentBufferSize = $(if ($Release) { 32MB } else { 4MB })
     $client.DefaultRequestHeaders.UserAgent.ParseAdd("StarDustArchive/$($script:ServiceVersion)")
     return $client
 }
@@ -4062,6 +4173,12 @@ function Handle-Request {
 
         if ($method -notin @("GET", "HEAD")) {
             Throw-PublicError -Status 405 -Code "method_not_allowed" -Message "此頁面不接受該 HTTP 方法。"
+        }
+        $image = [regex]::Match($path, '^/item-images/(hk4e|hkrpg|nap)/(\d{4,8})$')
+        if ($image.Success) {
+            Test-RequestOrigin -Request $Context.Request
+            Write-ItemImage -Context $Context -Key "$($image.Groups[1].Value)|$($image.Groups[2].Value)"
+            return
         }
         Write-StaticFile -Context $Context -Path $path
     } catch {

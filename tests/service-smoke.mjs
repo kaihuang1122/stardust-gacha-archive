@@ -90,6 +90,14 @@ try {
   // The page shows item names from here, and nothing asks GitHub by itself.
   const items = await expectJson("/api/items");
   assert.deepEqual(items.json, JSON.parse(await readFile(join(projectRoot, "local", "metadata", "item-index.json"), "utf8")));
+  // Every picture is asked for once per version of the index.
+  const image = await fetch(`${baseUrl}/item-images/hk4e/10000089?v=${items.json.version}`);
+  assert.equal(image.status, 200);
+  assert.equal(image.headers.get("content-type"), "image/avif");
+  assert.match(image.headers.get("cache-control"), /immutable/);
+  assert.equal(Buffer.from(await image.arrayBuffer()).toString("latin1", 4, 12), "ftypavif");
+  assert.equal(await rawStatus("/item-images/hk4e/99999999"), 404);
+  assert.equal(await rawStatus("/item-images/hk4e/10000089", { "sec-fetch-site": "cross-site" }), 403);
   const updates = await expectJson("/api/updates");
   assert.deepEqual(updates.json, { checking: false, checkedAt: null, error: null, program: null, itemIndex: null });
   const nothingNew = await expectJson("/api/updates/items", { method: "POST", headers: originHeaders });
