@@ -140,4 +140,4 @@ v1.0.0 至 v1.2.0 的 commit 由當時的原始碼壓縮包重建，內容逐位
 - [UIGF-API](https://github.com/UIGF-org/UIGF-API)：發布新索引前，用來核對原神 ID 的公開名稱表。
 - [HoYo.Gacha DiskCache 文件](https://github.com/lgou2w/HoYo.Gacha/blob/main/docs/DiskCache.md)：Chromium blockfile 快取格式參考。
 
-星塵檔案是非官方社群工具，與米哈遊、HoYoverse 或 Cognosphere 無關。遊戲名稱與相關商標屬其權利人；本專案不附帶遊戲圖片或官方素材。
+星塵檔案是非官方社群工具，與米哈遊、HoYoverse 或 Cognosphere 無關。遊戲名稱、圖示與相關商標屬其權利人；程式內附三款遊戲的官方圖示，只用來標示記錄屬於哪一款遊戲，不適用本專案的授權條款。

@@ -164,11 +164,18 @@ test("bridges the footer shutdown action to the desktop host", async () => {
 test("ships a local build with exactly the files its page uses", async () => {
   const folder = new URL("../release/app/", import.meta.url);
   const html = await readFile(new URL("index.html", folder), "utf8");
-  const used = [...html.matchAll(/(?:src|href)="\.\/([^"]+)"/g)].map((match) => match[1]).sort();
+  const used = [...html.matchAll(/(?:src|href)="\.\/([^"]+)"/g)].map((match) => match[1]);
+  for (const style of used.filter((path) => path.endsWith(".css"))) {
+    const css = await readFile(new URL(style, folder), "utf8");
+    used.push(...[...css.matchAll(/url\(\.\/([^)]+)\)/g)].map((match) => `assets/${match[1]}`));
+  }
   const shipped = (await readdir(folder, { recursive: true, withFileTypes: true }))
     .filter((entry) => entry.isFile() && entry.name !== "index.html")
     .map((entry) => `assets/${entry.name}`)
     .sort();
-  assert.deepEqual(shipped, used);
+  assert.deepEqual(shipped, used.sort());
+  for (const game of ["hk4e", "hkrpg", "nap"]) {
+    assert.ok(shipped.some((path) => path.startsWith(`assets/${game}-`)), `the icon of ${game}`);
+  }
   await access(new URL("../public/og.png", import.meta.url));
 });

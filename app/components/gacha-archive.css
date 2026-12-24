@@ -552,26 +552,24 @@ button {
 }
 
 .game-mark {
-  --game-accent: #777;
   width: 38px;
   height: 38px;
   flex: 0 0 auto;
-  display: grid;
-  place-items: center;
-  border: 1px solid color-mix(in srgb, var(--game-accent) 55%, #ffffff);
+  display: block;
   border-radius: 10px;
-  background: color-mix(in srgb, var(--game-accent) 15%, #ffffff);
-  color: color-mix(in srgb, var(--game-accent) 82%, #171918);
-  font-family: "Noto Serif TC", "PMingLiU", serif;
-  font-size: 15px;
-  font-weight: 800;
+  background-size: cover;
+  /* The Genshin icon is nearly as light as the page. */
+  box-shadow: inset 0 0 0 1px rgba(23, 25, 24, 0.16);
 }
+
+.game-mark--hk4e { background-image: url("../assets/hk4e.png"); }
+.game-mark--hkrpg { background-image: url("../assets/hkrpg.png"); }
+.game-mark--nap { background-image: url("../assets/nap.png"); }
 
 .game-mark--small {
   width: 24px;
   height: 24px;
   border-radius: 6px;
-  font-size: 11px;
 }
 
 .stats-grid {

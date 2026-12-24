@@ -108,22 +108,19 @@ export interface ServiceStatus {
 
 export const GAME_META: Record<
   GameKey,
-  { short: string; name: string; label: string; accent: string }
+  { name: string; label: string; accent: string }
 > = {
   hk4e: {
-    short: "原",
     name: "原神",
     label: "祈願",
     accent: "#6f83b7",
   },
   hkrpg: {
-    short: "鐵",
     name: "星穹鐵道",
     label: "躍遷",
     accent: "#765ec7",
   },
   nap: {
-    short: "絕",
     name: "絕區零",
     label: "調頻",
     accent: "#e2ad23",

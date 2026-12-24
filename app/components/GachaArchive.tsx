@@ -203,15 +203,12 @@ function StatCard({
 }
 
 function GameMark({ game, small = false }: { game: GameKey; small?: boolean }) {
-  const meta = GAME_META[game];
   return (
     <span
-      className={`game-mark${small ? " game-mark--small" : ""}`}
-      style={{ "--game-accent": meta.accent } as React.CSSProperties}
+      className={`game-mark game-mark--${game}${small ? " game-mark--small" : ""}`}
+      title={GAME_META[game].name}
       aria-hidden="true"
-    >
-      {meta.short}
-    </span>
+    />
   );
 }
 

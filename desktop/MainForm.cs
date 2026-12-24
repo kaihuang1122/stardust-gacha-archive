@@ -24,7 +24,7 @@ namespace StarDustArchive.Desktop
         private const string ServiceOrigin = "http://127.0.0.1:27183";
         private const string StatusUrl = ServiceOrigin + "/api/status";
         private const string ShutdownUrl = ServiceOrigin + "/api/shutdown";
-        private const string ServiceVersion = "1.4.0";
+        private const string ServiceVersion = "1.4.1";
         private const string WebView2DownloadUrl = "https://developer.microsoft.com/microsoft-edge/webview2/";
 
         private readonly string applicationRoot;
