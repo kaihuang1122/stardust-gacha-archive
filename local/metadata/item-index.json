@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "version": "2026.12.24",
-  "source": {"project":"lgou2w/HoYo.Gacha","url":"https://hoyo-gacha-v1.lgou2w.com/GachaMetadata/v2/index.json","sha1":"f19a58317b02c78ebc719d80293298ee20632fa2","license":"HoYo.Gacha project: MIT OR Apache-2.0; game names remain property of their rights holders"},
+  "version": "2027.01.01",
+  "source": {"project":"lgou2w/HoYo.Gacha","url":"https://hoyo-gacha-v1.lgou2w.com/GachaMetadata/v2/index.json","sha1":"119cb09cfd724f50cdd859f14583bdd357929262","license":"HoYo.Gacha project: MIT OR Apache-2.0; game names remain property of their rights holders"},
   "games": {
     "hk4e": [
       { "type": "角色", "items": [
@@ -740,6 +740,8 @@
         ["1641",4,"菲歐妮"],
         ["1651",4,"卡芙卡"],
         ["1661",4,"知更鳥"],
+        ["1671",4,"塞西莉亞"],
+        ["1691",4,"休琪"],
         ["2011",2,"哲"],
         ["2021",2,"鈴"]
       ] },
@@ -782,6 +784,7 @@
         ["13020",3,"炎炙沸釜"],
         ["13021",3,"血髓秘匣"],
         ["13022",3,"燭光詭計"],
+        ["13024",3,"滿分觀眾"],
         ["13101",3,"德瑪拉電池Ⅱ型"],
         ["13103",3,"聚寶箱"],
         ["13106",3,"居家服務員"],
@@ -849,7 +852,9 @@
         ["14163",4,"禁罪囚籠"],
         ["14164",4,"涅槃初翎"],
         ["14165",4,"蛛蛻遺歌"],
-        ["14166",4,"星韻流彩"]
+        ["14166",4,"星韻流彩"],
+        ["14167",4,"滄心遺珠"],
+        ["14169",4,"掩羽機鋒"]
       ] },
       { "type": "邦布", "items": [
         ["50001",3,"伊埃斯"],
